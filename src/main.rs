@@ -475,7 +475,7 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
     // Same hardware path as EternalMonitor: DXGI Desktop Duplication (ddagrab) -> NVENC ultra-low-latency H.264.
     std::process::Command::new(ffmpeg)
         .args([
-            "-loglevel", "quiet",
+            "-loglevel", "error",
             "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=1280:-2,format=yuv420p",
             "-c:v", "h264_nvenc",
             "-preset", "p1",
@@ -486,7 +486,6 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
             "-b:v", "8M",
             "-maxrate", "12M",
             "-bufsize", "4M",
-            "-repeat-headers", "1",
             "-f", "h264",
             "-",
         ])
