@@ -1,0 +1,5 @@
+/target
+/ios/build
+/ios/iPadPad.xcodeproj
+/ios/Payload
+/ios/*.ipa
