@@ -115,37 +115,44 @@ struct TouchButtonView: View {
     let geoSize: CGSize
     @State private var isDown = false
 
+    private var fillColor: Color {
+        if editMode { return Color.orange.opacity(0.45) }
+        if isDown { return Color.green.opacity(0.75) }
+        return Color.white.opacity(0.18)
+    }
+
+    private var strokeColor: Color {
+        editMode ? Color.orange : Color.white.opacity(0.45)
+    }
+
+    private var buttonGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if editMode {
+                    onMove(value.location, geoSize)
+                } else if !isDown {
+                    isDown = true
+                    onPress(true)
+                }
+            }
+            .onEnded { _ in
+                if !editMode && isDown {
+                    isDown = false
+                    onPress(false)
+                }
+            }
+    }
+
     var body: some View {
+        let fontSize: CGFloat = max(14, cfg.size * 0.24)
         Text(cfg.label)
-            .font(.system(size: max(14, cfg.size * 0.24), weight: .bold, design: .rounded))
+            .font(.system(size: fontSize, weight: .bold, design: .rounded))
             .foregroundColor(.white)
             .frame(width: cfg.size, height: cfg.size)
-            .background(
-                Circle().fill(
-                    editMode ? Color.orange.opacity(0.45) :
-                    isDown ? Color.green.opacity(0.75) :
-                    Color.white.opacity(0.18)
-                )
-            )
-            .overlay(Circle().stroke(editMode ? Color.orange : Color.white.opacity(0.45), lineWidth: 2))
+            .background(Circle().fill(fillColor))
+            .overlay(Circle().stroke(strokeColor, lineWidth: 2))
             .position(x: cfg.x * geoSize.width, y: cfg.y * geoSize.height)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if editMode {
-                            onMove(value.location, geoSize)
-                        } else if !isDown {
-                            isDown = true
-                            onPress(true)
-                        }
-                    }
-                    .onEnded { _ in
-                        if !editMode && isDown {
-                            isDown = false
-                            onPress(false)
-                        }
-                    }
-            )
+            .gesture(buttonGesture)
     }
 }
 
