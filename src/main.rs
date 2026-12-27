@@ -18,8 +18,125 @@ const ACT_ADS: u8 = 2;  // Right mouse button
 // ---------- Windows SendInput FFI ----------
 #[cfg(windows)]
 mod win {
-    use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
+    use std::ffi::{c_char, c_int, c_void};
+    use std::mem::{size_of, transmute, zeroed};
+    use std::ptr;
+
+    const APPLE_VID: u16 = 0x05AC;
+    const LIBUSB_PATH_MAX: usize = 512;
+
+    #[repr(C, packed)]
+    struct UsbDeviceDescriptor {
+        b_length: u8,
+        b_descriptor_type: u8,
+        bcd_usb: u16,
+        b_device_class: u8,
+        b_device_sub_class: u8,
+        b_device_protocol: u8,
+        b_max_packet_size0: u8,
+        id_vendor: u16,
+        id_product: u16,
+        bcd_device: u16,
+        i_manufacturer: u8,
+        i_product: u8,
+        i_serial_number: u8,
+        b_num_configurations: u8,
+    }
+
+    #[repr(C, packed)]
+    struct UsbDevice {
+        next: *mut UsbDevice,
+        prev: *mut UsbDevice,
+        filename: [u8; LIBUSB_PATH_MAX],
+        bus: *mut UsbBus,
+        descriptor: UsbDeviceDescriptor,
+        config: *mut c_void,
+        dev: *mut c_void,
+        devnum: u8,
+        num_children: u8,
+        children: *mut *mut UsbDevice,
+    }
+
+    #[repr(C, packed)]
+    struct UsbBus {
+        next: *mut UsbBus,
+        prev: *mut UsbBus,
+        dirname: [u8; LIBUSB_PATH_MAX],
+        devices: *mut UsbDevice,
+        location: u32,
+        root_dev: *mut UsbDevice,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    /// Sends Apple extra-current vendor request (0x40/0x40/0x6400/0x6400) via libusb0.dll.
+    pub fn apply_apple_fast_charge(enabled: bool) -> usize {
+        let candidates = [
+            b"libusb0.dll\0".as_slice(),
+            b"E:\\AI\\screenX\\assets\\libusb0\\amd64\\libusb0.dll\0".as_slice(),
+        ];
+        unsafe {
+            let mut hmod: *mut c_void = ptr::null_mut();
+            for c in candidates {
+                hmod = LoadLibraryA(c.as_ptr() as *const c_char);
+                if !hmod.is_null() {
+                    break;
+                }
+            }
+            if hmod.is_null() {
+                return 0;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return 0;
+                    }
+                    transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let usb_init = sym!("usb_init", unsafe extern "C" fn());
+            let usb_find_busses = sym!("usb_find_busses", unsafe extern "C" fn() -> c_int);
+            let usb_find_devices = sym!("usb_find_devices", unsafe extern "C" fn() -> c_int);
+            let usb_get_busses = sym!("usb_get_busses", unsafe extern "C" fn() -> *mut UsbBus);
+            let usb_open = sym!("usb_open", unsafe extern "C" fn(*mut UsbDevice) -> *mut c_void);
+            let usb_close = sym!("usb_close", unsafe extern "C" fn(*mut c_void) -> c_int);
+            let usb_control_msg = sym!(
+                "usb_control_msg",
+                unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, *mut c_char, c_int, c_int) -> c_int
+            );
+
+            usb_init();
+            usb_find_busses();
+            usb_find_devices();
+            let mut count = 0usize;
+            let mut bus = usb_get_busses();
+            let w_index: c_int = if enabled { 0x6400 } else { 0 };
+            while !bus.is_null() {
+                let mut dev = ptr::addr_of!((*bus).devices).read_unaligned();
+                while !dev.is_null() {
+                    let desc = ptr::addr_of!((*dev).descriptor).read_unaligned();
+                    if desc.id_vendor == APPLE_VID {
+                        let h = usb_open(dev);
+                        if !h.is_null() {
+                            let rc = usb_control_msg(h, 0x40, 0x40, 0x6400, w_index, ptr::null_mut(), 0, 600);
+                            usb_close(h);
+                            if rc >= 0 {
+                                count += 1;
+                            }
+                        }
+                    }
+                    dev = ptr::addr_of!((*dev).next).read_unaligned();
+                }
+                bus = ptr::addr_of!((*bus).next).read_unaligned();
+            }
+            count
+        }
+    }
 
     const INPUT_MOUSE: u32 = 0;
     const INPUT_KEYBOARD: u32 = 1;
@@ -137,6 +254,7 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
+    pub fn apply_apple_fast_charge(_enabled: bool) -> usize { 0 }
     pub fn mouse_move(_dx: i32, _dy: i32) {}
     pub fn mouse_button(_action: u8, _down: bool) {}
     pub fn key(_vk: u16, _down: bool) {}
@@ -292,7 +410,8 @@ fn main() {
     loop {
         match connect_ipad_over_usb(IPAD_PORT) {
             Ok(mut stream) => {
-                println!("[CONNECTED] iPad USB stream active (TCP_NODELAY).");
+                let fc = win::apply_apple_fast_charge(true);
+                println!("[CONNECTED] iPad USB stream active (TCP_NODELAY, fast_charge_devices={fc}).");
                 let mut buf = [0u8; PKT_LEN];
                 let (mut rem_x, mut rem_y) = (0.0f32, 0.0f32);
                 loop {
