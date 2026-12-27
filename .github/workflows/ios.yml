@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     runs-on: macos-latest
@@ -45,3 +48,48 @@ jobs:
         with:
           name: iPadPad-unsigned-ipa
           path: ios/iPadPad-unsigned.ipa
+
+      - name: Generate ESign/AltStore source.json
+        run: |
+          VER=$(grep -m1 'MARKETING_VERSION:' ios/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SIZE=$(stat -f%z ios/iPadPad-unsigned.ipa)
+          cat > source.json <<EOF
+          {
+            "name": "iPadPad Source",
+            "identifier": "com.ibra.ipadpad.source",
+            "apps": [
+              {
+                "name": "iPadPad",
+                "bundleIdentifier": "com.ibra.ipadpad",
+                "developerName": "Ibra",
+                "version": "${VER}",
+                "versionDate": "${DATE}",
+                "versionDescription": "Build #${{ github.run_number }} - USB PUBG controller + gyro + DXGI/NVENC mirror.",
+                "downloadURL": "https://github.com/${{ github.repository }}/releases/latest/download/iPadPad-unsigned.ipa",
+                "localizedDescription": "Low-latency USB PUBG controller for iPad with gyro, custom HUD, and hardware screen mirroring.",
+                "size": ${SIZE},
+                "versions": [
+                  {
+                    "version": "${VER}",
+                    "date": "${DATE}",
+                    "localizedDescription": "Build #${{ github.run_number }}",
+                    "downloadURL": "https://github.com/${{ github.repository }}/releases/latest/download/iPadPad-unsigned.ipa",
+                    "size": ${SIZE}
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+      - name: Publish rolling GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 'MARKETING_VERSION:' ios/project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          gh release delete latest --yes || true
+          gh release create latest ios/iPadPad-unsigned.ipa source.json \
+            --latest \
+            --title "iPadPad v${VER} (build #${{ github.run_number }})" \
+            --notes "Auto-built for ESign / AltStore / SideStore."
