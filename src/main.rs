@@ -476,16 +476,18 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new(ffmpeg)
         .args([
             "-loglevel", "error",
-            "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=1280:-2,format=yuv420p",
+            "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,format=yuv420p",
             "-c:v", "h264_nvenc",
-            "-preset", "p1",
+            "-preset", "p3",
             "-tune", "ull",
             "-zerolatency", "1",
             "-bf", "0",
             "-g", "60",
-            "-b:v", "8M",
-            "-maxrate", "12M",
-            "-bufsize", "4M",
+            "-rc", "vbr",
+            "-cq", "19",
+            "-b:v", "25M",
+            "-maxrate", "35M",
+            "-bufsize", "10M",
             "-f", "h264",
             "-",
         ])
