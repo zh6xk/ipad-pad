@@ -47,7 +47,7 @@ final class PadServer: ObservableObject {
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let self, self.gyroEnabled, self.connected, let r = data?.rotationRate else { return }
             let dx = Float(-r.x * self.sensitivity)
-            let dy = Float(-r.y * self.sensitivity)
+            let dy = Float(r.y * self.sensitivity)
             if abs(dx) < 0.05 && abs(dy) < 0.05 { return }
             self.sendGyro(dx: dx, dy: dy)
         }
