@@ -3,6 +3,7 @@ import Network
 import CoreMotion
 import AVFoundation
 import CoreMedia
+import QuartzCore
 
 // Wire protocol (10 bytes, matches src/main.rs):
 //   [0] type: 0=heartbeat, 1=gyro, 2=button
@@ -31,9 +32,22 @@ final class ScreenReceiver: ObservableObject {
     private var formatDesc: CMVideoFormatDescription? = nil
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
+    private var displayLink: CADisplayLink?
 
     init() {
         applyScaleMode()
+        displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
+        if #available(iOS 15.0, *) {
+            // Hint ProMotion to stay at 120Hz instead of idling down to 60Hz.
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        }
+        displayLink?.add(to: .main, forMode: .common)
+    }
+
+    @objc private func onVSync() {}
+
+    deinit {
+        displayLink?.invalidate()
     }
 
     private func applyScaleMode() {

@@ -480,7 +480,8 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
             "-flags", "low_delay",
             "-probesize", "32",
             "-analyzeduration", "0",
-            "-filter_complex", "ddagrab=framerate=120:draw_mouse=1,hwdownload,format=bgra,format=yuv420p",
+            "-filter_threads", "4",
+            "-filter_complex", "ddagrab=framerate=120:draw_mouse=1,hwdownload,format=bgra,format=nv12",
             "-c:v", "h264_nvenc",
             "-preset", "p1",
             "-tune", "ull",
@@ -494,10 +495,10 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
             "-bf", "0",
             "-g", "60",
             "-rc", "vbr",
-            "-cq", "21",
-            "-b:v", "28M",
-            "-maxrate", "40M",
-            "-bufsize", "2M",
+            "-cq", "22",
+            "-b:v", "20M",
+            "-maxrate", "30M",
+            "-bufsize", "1500k",
             "-flush_packets", "1",
             "-f", "h264",
             "-",
@@ -532,25 +533,22 @@ fn stream_screen_to_ipad() {
 
             if let Some(mut stdout) = child.stdout.take() {
                 let mut acc = Vec::with_capacity(512 * 1024);
+                let mut tx_buf = Vec::with_capacity(256 * 1024);
                 let mut chunk = [0u8; 32768];
                 loop {
                     match stdout.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             acc.extend_from_slice(&chunk[..n]);
-                            let mut sent_any = false;
+                            tx_buf.clear();
                             while let Some(nal) = extract_h264_nal(&mut acc) {
-                                let len = (nal.len() as u32).to_le_bytes();
-                                if stream.write_all(&len).is_err() || stream.write_all(&nal).is_err() {
-                                    socket_alive = false;
-                                    break;
-                                }
-                                sent_any = true;
+                                // Coalesce [len][nal] into one TCP write to halve packet overhead at 120fps.
+                                tx_buf.extend_from_slice(&(nal.len() as u32).to_le_bytes());
+                                tx_buf.extend_from_slice(&nal);
                             }
-                            if !socket_alive {
-                                break;
-                            }
-                            if sent_any && stream.flush().is_err() {
+                            if !tx_buf.is_empty()
+                                && (stream.write_all(&tx_buf).is_err() || stream.flush().is_err())
+                            {
                                 socket_alive = false;
                                 break;
                             }
