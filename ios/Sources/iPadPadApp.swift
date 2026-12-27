@@ -11,12 +11,20 @@ final class PadServer: ObservableObject {
     @Published var connected = false
     @Published var gyroEnabled = true
     @Published var sensitivity: Double = 14.0
+    @Published var touchSensitivity: Double = 1.6
+    @Published var updateTag: String? = nil
+    @Published var updateURL: URL? = nil
 
     private var listener: NWListener?
     private var conn: NWConnection?
     private let queue = DispatchQueue(label: "ipadpad.net", qos: .userInteractive)
     private let motion = CMMotionManager()
     private let port: NWEndpoint.Port = 45678
+    private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/zh6xk/ipad-pad/releases/latest")!
+
+    var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
+    }
 
     func start() {
         guard listener == nil else { return }
@@ -59,6 +67,30 @@ final class PadServer: ObservableObject {
         bytes[1] = code
         bytes[2] = down ? 1 : 0
         send(bytes)
+    }
+
+    func sendAimDelta(dx: Float, dy: Float) {
+        if abs(dx) < 0.05 && abs(dy) < 0.05 { return }
+        sendGyro(dx: dx, dy: dy)
+    }
+
+    func checkForUpdate() {
+        var req = URLRequest(url: Self.latestReleaseAPI)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self, let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String,
+                  let html = json["html_url"] as? String,
+                  let url = URL(string: html) else { return }
+            let clean = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            if clean.compare(self.currentVersion, options: .numeric) == .orderedDescending {
+                DispatchQueue.main.async {
+                    self.updateTag = tag
+                    self.updateURL = url
+                }
+            }
+        }.resume()
     }
 
     private func sendGyro(dx: Float, dy: Float) {
@@ -373,12 +405,33 @@ struct ContentView: View {
     @State private var buttons: [PadButtonConfig] = Self.loadLayout()
     @State private var editMode = false
     @State private var selectedId: String? = nil
+    @State private var lastAimPoint: CGPoint? = nil
     private static let layoutKey = "ipadpad.layout.v2"
+
+    private var touchAimGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                guard !editMode else { return }
+                if let prev = lastAimPoint {
+                    let dx = Float((value.location.x - prev.x) * server.touchSensitivity)
+                    let dy = Float((value.location.y - prev.y) * server.touchSensitivity)
+                    server.sendAimDelta(dx: dx, dy: dy)
+                }
+                lastAimPoint = value.location
+            }
+            .onEnded { _ in
+                lastAimPoint = nil
+            }
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color(white: 0.08).ignoresSafeArea()
+                // Swipe anywhere on empty background to move camera (touch aim)
+                Color(white: 0.08)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .gesture(touchAimGesture)
 
                 // Analog movement stick (left side)
                 AnalogStickView { vk, down in
@@ -421,10 +474,31 @@ struct ContentView: View {
                     EditBarView(cfg: $buttons[idx], onSave: { Self.saveLayout(buttons) })
                         .position(x: geo.size.width / 2, y: 76)
                 }
+
+                // Update banner when a newer GitHub Release exists
+                if let tag = server.updateTag, let url = server.updateURL {
+                    HStack(spacing: 10) {
+                        Text("Update \(tag) tersedia")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.black)
+                        Link("Download", destination: url)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.blue)
+                        Button("×") { server.updateTag = nil }
+                            .foregroundColor(.black.opacity(0.7))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.yellow))
+                    .position(x: geo.size.width / 2, y: editMode ? 124 : 70)
+                }
             }
         }
         .statusBarHidden(true)
-        .onAppear { server.start() }
+        .onAppear {
+            server.start()
+            server.checkForUpdate()
+        }
     }
 
     static func loadLayout() -> [PadButtonConfig] {
