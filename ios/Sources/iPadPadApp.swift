@@ -13,6 +13,9 @@ import CoreMedia
 // and feeds them directly into Apple VideoToolbox via AVSampleBufferDisplayLayer.
 final class ScreenReceiver: ObservableObject {
     @Published var enabled: Bool = true
+    @Published var scaleMode: String = "fit" { // "fit", "stretch", "crop"
+        didSet { applyScaleMode() }
+    }
     let displayLayer = AVSampleBufferDisplayLayer()
 
     private var listener: NWListener?
@@ -25,7 +28,15 @@ final class ScreenReceiver: ObservableObject {
     private let port: NWEndpoint.Port = 45679
 
     init() {
-        displayLayer.videoGravity = .resizeAspectFill
+        applyScaleMode()
+    }
+
+    private func applyScaleMode() {
+        switch scaleMode {
+        case "stretch": displayLayer.videoGravity = .resize
+        case "crop":    displayLayer.videoGravity = .resizeAspectFill
+        default:        displayLayer.videoGravity = .resizeAspect
+        }
     }
 
     func start() {
@@ -811,6 +822,12 @@ struct SettingsSheetView: View {
             Form {
                 Section("Layar PC") {
                     Toggle("Tampilkan Layar PC (Mirror)", isOn: $video.enabled)
+                    Picker("Mode Layar", selection: $video.scaleMode) {
+                        Text("Fit (Utuh, Tanpa Terpotong)").tag("fit")
+                        Text("Stretch (Full Layar iPad)").tag("stretch")
+                        Text("Crop (Fill)").tag("crop")
+                    }
+                    .pickerStyle(.menu)
                 }
 
                 Section("Gyro & Aim") {
