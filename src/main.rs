@@ -472,22 +472,33 @@ fn extract_h264_nal(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
-    // Same hardware path as EternalMonitor: DXGI Desktop Duplication (ddagrab) -> NVENC ultra-low-latency H.264.
+    // Ultra-low-latency hardware path: DXGI Desktop Duplication (ddagrab) -> NVENC H.264 (zero-delay, no B-frames, native res).
     std::process::Command::new(ffmpeg)
         .args([
             "-loglevel", "error",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-probesize", "32",
+            "-analyzeduration", "0",
             "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,format=yuv420p",
             "-c:v", "h264_nvenc",
-            "-preset", "p3",
+            "-preset", "p1",
             "-tune", "ull",
             "-zerolatency", "1",
+            "-delay", "0",
+            "-rc-lookahead", "0",
+            "-spatial-aq", "0",
+            "-temporal-aq", "0",
+            "-no-scenecut", "1",
+            "-forced-idr", "1",
             "-bf", "0",
-            "-g", "60",
+            "-g", "30",
             "-rc", "vbr",
             "-cq", "19",
-            "-b:v", "25M",
-            "-maxrate", "35M",
-            "-bufsize", "10M",
+            "-b:v", "22M",
+            "-maxrate", "30M",
+            "-bufsize", "2M",
+            "-flush_packets", "1",
             "-f", "h264",
             "-",
         ])
@@ -501,48 +512,63 @@ fn stream_screen_to_ipad() {
         let mut stream = match connect_ipad_over_usb(IPAD_VIDEO_PORT) {
             Ok(s) => s,
             Err(_) => {
-                thread::sleep(Duration::from_millis(1200));
+                thread::sleep(Duration::from_millis(800));
                 continue;
             }
         };
-        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}).");
-        let mut child = match spawn_h264_ffmpeg(&ffmpeg) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[VIDEO] ffmpeg gagal dijalankan: {e}");
-                thread::sleep(Duration::from_secs(3));
-                continue;
-            }
-        };
+        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, ULL native).");
 
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut acc = Vec::with_capacity(512 * 1024);
-            let mut chunk = [0u8; 65536];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        acc.extend_from_slice(&chunk[..n]);
-                        let mut disconnected = false;
-                        while let Some(nal) = extract_h264_nal(&mut acc) {
-                            let len = (nal.len() as u32).to_le_bytes();
-                            if stream.write_all(&len).is_err() || stream.write_all(&nal).is_err() {
-                                disconnected = true;
+        // Keep TCP socket open across DXGI_ERROR_ACCESS_LOST (887a0026) restarts (Alt+Tab / fullscreen / UAC).
+        let mut socket_alive = true;
+        while socket_alive {
+            let mut child = match spawn_h264_ffmpeg(&ffmpeg) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[VIDEO] ffmpeg gagal dijalankan: {e}");
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            };
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut acc = Vec::with_capacity(512 * 1024);
+                let mut chunk = [0u8; 32768];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&chunk[..n]);
+                            let mut sent_any = false;
+                            while let Some(nal) = extract_h264_nal(&mut acc) {
+                                let len = (nal.len() as u32).to_le_bytes();
+                                if stream.write_all(&len).is_err() || stream.write_all(&nal).is_err() {
+                                    socket_alive = false;
+                                    break;
+                                }
+                                sent_any = true;
+                            }
+                            if !socket_alive {
                                 break;
                             }
-                        }
-                        if disconnected {
-                            break;
-                        }
-                        if acc.len() > 8 * 1024 * 1024 {
-                            acc.clear();
+                            if sent_any && stream.flush().is_err() {
+                                socket_alive = false;
+                                break;
+                            }
+                            if acc.len() > 8 * 1024 * 1024 {
+                                acc.clear();
+                            }
                         }
                     }
                 }
             }
+            let _ = child.kill();
+            let _ = child.wait();
+            if socket_alive {
+                // Likely DXGI_ERROR_ACCESS_LOST (0x887A0026): respawn capture without dropping iPad mirror.
+                println!("[VIDEO] Capture terputus sementara (mis. Alt+Tab / fullscreen), restart otomatis...");
+                thread::sleep(Duration::from_millis(150));
+            }
         }
-        let _ = child.kill();
-        let _ = child.wait();
         println!("[VIDEO] Screen mirror disconnected.");
     }
 }

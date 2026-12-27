@@ -21,6 +21,7 @@ final class ScreenReceiver: ObservableObject {
     private var listener: NWListener?
     private var conn: NWConnection?
     private var rxBuf = Data()
+    private var rxOffset = 0
     private var sps: Data? = nil
     private var pps: Data? = nil
     private var formatDesc: CMVideoFormatDescription? = nil
@@ -51,6 +52,7 @@ final class ScreenReceiver: ObservableObject {
             self.conn?.cancel()
             self.conn = newConn
             self.rxBuf.removeAll(keepingCapacity: true)
+            self.rxOffset = 0
             self.sps = nil
             self.pps = nil
             self.formatDesc = nil
@@ -78,21 +80,31 @@ final class ScreenReceiver: ObservableObject {
     }
 
     private func drainNALs() {
-        while rxBuf.count >= 4 {
+        while rxBuf.count - rxOffset >= 4 {
             let len = rxBuf.withUnsafeBytes { raw -> Int in
-                let v = raw.loadUnaligned(as: UInt32.self)
+                let v = raw.loadUnaligned(fromByteOffset: rxOffset, as: UInt32.self)
                 return Int(UInt32(littleEndian: v))
             }
             if len <= 0 || len > 8_000_000 {
                 rxBuf.removeAll(keepingCapacity: true)
+                rxOffset = 0
                 return
             }
-            if rxBuf.count < 4 + len { return }
-            let nal = rxBuf.subdata(in: 4..<(4 + len))
-            rxBuf.removeSubrange(0..<(4 + len))
+            if rxBuf.count - rxOffset < 4 + len { break }
+            let start = rxOffset + 4
+            let end = start + len
+            let nal = rxBuf.subdata(in: start..<end)
+            rxOffset = end
             if enabled {
                 handleNAL(nal)
             }
+        }
+        if rxOffset == rxBuf.count {
+            rxBuf.removeAll(keepingCapacity: true)
+            rxOffset = 0
+        } else if rxOffset > 65536 {
+            rxBuf.removeSubrange(0..<rxOffset)
+            rxOffset = 0
         }
     }
 
@@ -193,12 +205,11 @@ final class ScreenReceiver: ObservableObject {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
         }
-        DispatchQueue.main.async {
-            if self.displayLayer.status == .failed {
-                self.displayLayer.flush()
-            }
-            self.displayLayer.enqueue(sb)
+        // Enqueue directly on high-priority video queue to avoid main-thread SwiftUI latency.
+        if displayLayer.status == .failed {
+            displayLayer.flush()
         }
+        displayLayer.enqueue(sb)
     }
 }
 
@@ -237,6 +248,13 @@ final class PadServer: ObservableObject {
     private var listener: NWListener?
     private var conn: NWConnection?
     private let queue = DispatchQueue(label: "ipadpad.net", qos: .userInteractive)
+    private let gyroQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "ipadpad.gyro"
+        q.qualityOfService = .userInteractive
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
     private let motion = CMMotionManager()
     private let port: NWEndpoint.Port = 45678
     private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/zh6xk/ipad-pad/releases/latest")!
@@ -271,7 +289,8 @@ final class PadServer: ObservableObject {
     private func startGyro() {
         guard motion.isDeviceMotionAvailable else { return }
         motion.deviceMotionUpdateInterval = 1.0 / 120.0
-        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+        // Run 120Hz gyro off the main thread so it never delays SwiftUI touch buttons.
+        motion.startDeviceMotionUpdates(to: gyroQueue) { [weak self] data, _ in
             guard let self, self.gyroEnabled, self.connected, let r = data?.rotationRate else { return }
             let dx = Float(-r.x * self.sensitivity)
             let dy = Float(r.y * self.sensitivity)
@@ -515,8 +534,8 @@ struct AnalogStickView: View {
                 let angle = atan2(dy, dx)
                 let ox = cos(angle) * clamped
                 let oy = sin(angle) * clamped
-                offset = CGSize(width: ox, height: oy)
                 applyDirection(dx: ox, dy: oy)
+                offset = CGSize(width: ox, height: oy)
             }
             .onEnded { _ in
                 if editMode {
@@ -724,14 +743,15 @@ struct TouchButtonView: View {
                     onSelect()
                     onMove(value.location)
                 } else if !isDown {
-                    isDown = true
+                    // Send USB packet immediately before scheduling UI highlight redraw.
                     onPress(true)
+                    isDown = true
                 }
             }
             .onEnded { _ in
                 if !editMode && isDown {
-                    isDown = false
                     onPress(false)
+                    isDown = false
                 }
             }
     }
@@ -751,6 +771,7 @@ struct TouchButtonView: View {
         .frame(width: cfg.size, height: cfg.size)
         .background(Circle().fill(fillColor))
         .overlay(Circle().stroke(strokeColor, lineWidth: isSelected ? 3 : 1.4))
+        .transaction { $0.animation = nil }
         .position(x: cfg.x * geoSize.width, y: cfg.y * geoSize.height)
         .gesture(buttonGesture)
     }
