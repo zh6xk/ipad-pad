@@ -187,6 +187,25 @@ mod win {
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
     }
 
+    #[cfg(windows)]
+    pub fn ensure_fast_charge_filter() {
+        let mut candidates = vec![std::path::PathBuf::from("install_fast_charge_filter.ps1")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("install_fast_charge_filter.ps1"));
+                if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                    candidates.push(root.join("install_fast_charge_filter.ps1"));
+                }
+            }
+        }
+        if let Some(script) = candidates.into_iter().find(|p| p.exists()) {
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(script)
+                .spawn();
+        }
+    }
+
     pub fn mouse_move(dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -255,6 +274,7 @@ mod win {
 #[cfg(not(windows))]
 mod win {
     pub fn apply_apple_fast_charge(_enabled: bool) -> usize { 0 }
+    pub fn ensure_fast_charge_filter() {}
     pub fn mouse_move(_dx: i32, _dy: i32) {}
     pub fn mouse_button(_action: u8, _down: bool) {}
     pub fn key(_vk: u16, _down: bool) {}
@@ -407,10 +427,16 @@ fn handle_packet(pkt: Packet, rem_x: &mut f32, rem_y: &mut f32) {
 
 fn main() {
     println!("ipad-pad receiver (USB via usbmuxd -> SendInput, port {IPAD_PORT})");
+    let mut tried_filter_install = false;
     loop {
         match connect_ipad_over_usb(IPAD_PORT) {
             Ok(mut stream) => {
                 let fc = win::apply_apple_fast_charge(true);
+                if fc == 0 && !tried_filter_install {
+                    tried_filter_install = true;
+                    println!("[FAST CHARGE] Filter libusb0 belum aktif - memicu installer otomatis (UAC)...");
+                    win::ensure_fast_charge_filter();
+                }
                 println!("[CONNECTED] iPad USB stream active (TCP_NODELAY, fast_charge_devices={fc}).");
                 let mut buf = [0u8; PKT_LEN];
                 let (mut rem_x, mut rem_y) = (0.0f32, 0.0f32);
