@@ -426,9 +426,18 @@ fn handle_packet(pkt: Packet, rem_x: &mut f32, rem_y: &mut f32) {
     }
 }
 
-// ---------- Low-latency PC -> iPad Screen Stream (MJPEG over USB port 45679) ----------
-// shortcut: MJPEG via ffmpeg gdigrab (~1 frame latency, simple UIImage decode); upgrade to H.264 NVENC/VTDecompressionSession if higher resolution/60+fps needed.
+// ---------- Low-latency PC -> iPad Screen Stream (DXGI ddagrab + NVENC H.264 over USB port 45679) ----------
 fn find_ffmpeg() -> String {
+    // Prefer system ffmpeg (has ddagrab + h264_nvenc) before bundled fallback.
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+    {
+        return "ffmpeg".to_string();
+    }
     let fallback = r"E:\AI\screenX\third_party\ffmpeg-cli\ffmpeg.exe";
     if std::path::Path::new(fallback).exists() {
         return fallback.to_string();
@@ -436,13 +445,53 @@ fn find_ffmpeg() -> String {
     "ffmpeg".to_string()
 }
 
-fn extract_jpeg_frame(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let start = acc.windows(2).position(|w| w == [0xFF, 0xD8])?;
-    if start > 0 {
-        acc.drain(..start);
+/// Finds the start offset and start-code length (3 or 4) of an Annex-B start code at or after `from`.
+fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 < buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
     }
-    let end = acc[2..].windows(2).position(|w| w == [0xFF, 0xD9])? + 4;
-    Some(acc.drain(..end).collect())
+    None
+}
+
+/// Pops one complete Annex-B NAL payload (WITHOUT start code prefix) from `acc`.
+fn extract_h264_nal(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let (s_pos, s_len) = find_start_code(acc, 0)?;
+    let (e_pos, _) = find_start_code(acc, s_pos + s_len)?;
+    let nal = acc[s_pos + s_len..e_pos].to_vec();
+    acc.drain(..e_pos);
+    if nal.is_empty() { None } else { Some(nal) }
+}
+
+fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
+    // Same hardware path as EternalMonitor: DXGI Desktop Duplication (ddagrab) -> NVENC ultra-low-latency H.264.
+    std::process::Command::new(ffmpeg)
+        .args([
+            "-loglevel", "quiet",
+            "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=1280:-2,format=yuv420p",
+            "-c:v", "h264_nvenc",
+            "-preset", "p1",
+            "-tune", "ull",
+            "-zerolatency", "1",
+            "-bf", "0",
+            "-g", "60",
+            "-b:v", "8M",
+            "-maxrate", "12M",
+            "-bufsize", "4M",
+            "-repeat-headers", "1",
+            "-f", "h264",
+            "-",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
 }
 
 fn stream_screen_to_ipad() {
@@ -455,22 +504,8 @@ fn stream_screen_to_ipad() {
                 continue;
             }
         };
-        println!("[VIDEO] Screen mirror connected (port {IPAD_VIDEO_PORT}).");
-        let mut child = match std::process::Command::new(&ffmpeg)
-            .args([
-                "-loglevel", "quiet",
-                "-f", "gdigrab",
-                "-framerate", "45",
-                "-i", "desktop",
-                "-vf", "scale=1280:-2",
-                "-c:v", "mjpeg",
-                "-q:v", "6",
-                "-f", "image2pipe",
-                "-",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        {
+        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}).");
+        let mut child = match spawn_h264_ffmpeg(&ffmpeg) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[VIDEO] ffmpeg gagal dijalankan: {e}");
@@ -480,7 +515,7 @@ fn stream_screen_to_ipad() {
         };
 
         if let Some(mut stdout) = child.stdout.take() {
-            let mut acc = Vec::with_capacity(256 * 1024);
+            let mut acc = Vec::with_capacity(512 * 1024);
             let mut chunk = [0u8; 65536];
             loop {
                 match stdout.read(&mut chunk) {
@@ -488,9 +523,9 @@ fn stream_screen_to_ipad() {
                     Ok(n) => {
                         acc.extend_from_slice(&chunk[..n]);
                         let mut disconnected = false;
-                        while let Some(frame) = extract_jpeg_frame(&mut acc) {
-                            let len = (frame.len() as u32).to_le_bytes();
-                            if stream.write_all(&len).is_err() || stream.write_all(&frame).is_err() {
+                        while let Some(nal) = extract_h264_nal(&mut acc) {
+                            let len = (nal.len() as u32).to_le_bytes();
+                            if stream.write_all(&len).is_err() || stream.write_all(&nal).is_err() {
                                 disconnected = true;
                                 break;
                             }
@@ -498,7 +533,7 @@ fn stream_screen_to_ipad() {
                         if disconnected {
                             break;
                         }
-                        if acc.len() > 4 * 1024 * 1024 {
+                        if acc.len() > 8 * 1024 * 1024 {
                             acc.clear();
                         }
                     }
@@ -579,10 +614,10 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_jpeg_frame() {
-        let mut buf = vec![0x00, 0x11, 0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0xCC];
-        let f = extract_jpeg_frame(&mut buf).unwrap();
-        assert_eq!(f, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
-        assert_eq!(buf, vec![0xFF, 0xD8, 0xCC]);
+    fn test_extract_h264_nal() {
+        let mut buf = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0xAA, 0xBB, 0x00, 0x00, 0x01, 0x68, 0xCC, 0x00, 0x00, 0x00, 0x01, 0x65];
+        assert_eq!(extract_h264_nal(&mut buf), Some(vec![0x67, 0xAA, 0xBB]));
+        assert_eq!(extract_h264_nal(&mut buf), Some(vec![0x68, 0xCC]));
+        assert_eq!(buf, vec![0x00, 0x00, 0x00, 0x01, 0x65]);
     }
 }

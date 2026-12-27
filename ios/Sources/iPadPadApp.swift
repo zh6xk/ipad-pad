@@ -1,22 +1,32 @@
 import SwiftUI
 import Network
 import CoreMotion
+import AVFoundation
+import CoreMedia
 
 // Wire protocol (10 bytes, matches src/main.rs):
 //   [0] type: 0=heartbeat, 1=gyro, 2=button
 //   type 1: [1..5] f32 LE dx, [5..9] f32 LE dy
 //   type 2: [1] u8 code (Windows VK, or 1=LMB, 2=RMB), [2] u8 down (1/0)
 
-// Receives MJPEG frames ([u32 LE len][jpeg bytes]) from PC over USB port 45679
+// Receives raw H.264 NAL units ([u32 LE len][nal bytes]) over USB port 45679
+// and feeds them directly into Apple VideoToolbox via AVSampleBufferDisplayLayer.
 final class ScreenReceiver: ObservableObject {
-    @Published var frame: UIImage? = nil
     @Published var enabled: Bool = true
+    let displayLayer = AVSampleBufferDisplayLayer()
 
     private var listener: NWListener?
     private var conn: NWConnection?
     private var rxBuf = Data()
+    private var sps: Data? = nil
+    private var pps: Data? = nil
+    private var formatDesc: CMVideoFormatDescription? = nil
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
+
+    init() {
+        displayLayer.videoGravity = .resizeAspectFill
+    }
 
     func start() {
         guard listener == nil else { return }
@@ -30,6 +40,10 @@ final class ScreenReceiver: ObservableObject {
             self.conn?.cancel()
             self.conn = newConn
             self.rxBuf.removeAll(keepingCapacity: true)
+            self.sps = nil
+            self.pps = nil
+            self.formatDesc = nil
+            DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
             newConn.start(queue: self.queue)
             self.receiveNext(on: newConn)
         }
@@ -38,37 +52,166 @@ final class ScreenReceiver: ObservableObject {
     }
 
     private func receiveNext(on c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, err in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, isComplete, err in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.rxBuf.append(data)
-                self.drainFrames()
+                self.drainNALs()
             }
             if isComplete || err != nil {
-                DispatchQueue.main.async { self.frame = nil }
+                DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
                 return
             }
             self.receiveNext(on: c)
         }
     }
 
-    private func drainFrames() {
+    private func drainNALs() {
         while rxBuf.count >= 4 {
             let len = rxBuf.withUnsafeBytes { raw -> Int in
                 let v = raw.loadUnaligned(as: UInt32.self)
                 return Int(UInt32(littleEndian: v))
             }
-            if len <= 0 || len > 4_000_000 {
+            if len <= 0 || len > 8_000_000 {
                 rxBuf.removeAll(keepingCapacity: true)
                 return
             }
             if rxBuf.count < 4 + len { return }
-            let jpg = rxBuf.subdata(in: 4..<(4 + len))
+            let nal = rxBuf.subdata(in: 4..<(4 + len))
             rxBuf.removeSubrange(0..<(4 + len))
-            if enabled, let img = UIImage(data: jpg) {
-                DispatchQueue.main.async { self.frame = img }
+            if enabled {
+                handleNAL(nal)
             }
         }
+    }
+
+    private func handleNAL(_ nal: Data) {
+        guard let first = nal.first else { return }
+        let nalType = first & 0x1F
+        switch nalType {
+        case 7: // SPS
+            if sps != nal {
+                sps = nal
+                rebuildFormatDesc()
+            }
+        case 8: // PPS
+            if pps != nal {
+                pps = nal
+                rebuildFormatDesc()
+            }
+        case 1, 5: // Non-IDR / IDR slice
+            enqueueSlice(nal)
+        default:
+            break
+        }
+    }
+
+    private func rebuildFormatDesc() {
+        guard let sps, let pps else { return }
+        var desc: CMVideoFormatDescription?
+        let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
+            pps.withUnsafeBytes { ppsRaw -> OSStatus in
+                guard let spsPtr = spsRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                let ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                let sizes: [Int] = [sps.count, pps.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: ptrs,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+        }
+        if status == noErr {
+            formatDesc = desc
+        }
+    }
+
+    private func enqueueSlice(_ nal: Data) {
+        guard let desc = formatDesc else { return }
+        var avcc = Data(capacity: 4 + nal.count)
+        var beLen = UInt32(nal.count).bigEndian
+        withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
+        avcc.append(nal)
+
+        var blockBuf: CMBlockBuffer?
+        let bStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            var tmp: CMBlockBuffer?
+            let s1 = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: avcc.count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: avcc.count,
+                flags: 0,
+                blockBufferOut: &tmp
+            )
+            guard s1 == kCMBlockBufferNoErr, let blk = tmp else { return s1 }
+            let s2 = CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blk, offsetIntoDestination: 0, dataLength: avcc.count)
+            blockBuf = blk
+            return s2
+        }
+        guard bStatus == kCMBlockBufferNoErr, let block = blockBuf else { return }
+
+        var sampleBuf: CMSampleBuffer?
+        var sampleSize = avcc.count
+        let sStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuf
+        )
+        guard sStatus == noErr, let sb = sampleBuf else { return }
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(arr) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+        DispatchQueue.main.async {
+            if self.displayLayer.status == .failed {
+                self.displayLayer.flush()
+            }
+            self.displayLayer.enqueue(sb)
+        }
+    }
+}
+
+struct H264VideoView: UIViewRepresentable {
+    let layer: AVSampleBufferDisplayLayer
+
+    final class ContainerView: UIView {
+        var displayLayer: AVSampleBufferDisplayLayer?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            displayLayer?.frame = bounds
+        }
+    }
+
+    func makeUIView(context: Context) -> ContainerView {
+        let v = ContainerView()
+        v.backgroundColor = .clear
+        v.displayLayer = layer
+        v.layer.addSublayer(layer)
+        return v
+    }
+
+    func updateUIView(_ uiView: ContainerView, context: Context) {
+        layer.frame = uiView.bounds
     }
 }
 
@@ -831,10 +974,8 @@ struct ContentView: View {
             ZStack {
                 Color(white: 0.08).ignoresSafeArea()
 
-                if video.enabled, let img = video.frame {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
+                if video.enabled {
+                    H264VideoView(layer: video.displayLayer)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .ignoresSafeArea()
