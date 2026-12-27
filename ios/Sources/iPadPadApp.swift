@@ -459,7 +459,11 @@ struct AnalogStickView: View {
     @State private var overLock = false
     @State private var held: Set<UInt8> = []
 
-    private var knobRadius: CGFloat { CGFloat(cfg.radius * 0.38) }
+    private var uiScale: CGFloat { geoSize.height < 520 ? 0.68 : 1.0 }
+    private var effRadius: CGFloat { CGFloat(cfg.radius) * uiScale }
+    private var effLockSize: CGFloat { CGFloat(cfg.lockSize) * uiScale }
+    private var effLockDist: CGFloat { CGFloat(cfg.lockDistance) * uiScale }
+    private var knobRadius: CGFloat { effRadius * 0.38 }
 
     // Higher sprintSensitivity (0..100%) => smaller forward push needed to sprint
     private var sprintThreshold: CGFloat {
@@ -478,7 +482,7 @@ struct AnalogStickView: View {
     }
 
     private func applyDirection(dx: CGFloat, dy: CGFloat) {
-        let r = max(1, CGFloat(cfg.radius))
+        let r = max(1, effRadius)
         let nx = dx / r
         let ny = dy / r
         let dead: CGFloat = 0.20
@@ -493,7 +497,7 @@ struct AnalogStickView: View {
     private func releaseStick() {
         isDragging = false
         if sprintLocked {
-            offset = CGSize(width: 0, height: -cfg.radius * 0.8)
+            offset = CGSize(width: 0, height: -effRadius * 0.8)
             setKey(0x57, true)
             setKey(0x10, true)
             setKey(0x41, false)
@@ -520,8 +524,8 @@ struct AnalogStickView: View {
                 let dx = val.translation.width
                 let dy = val.translation.height
                 let dist = hypot(dx, dy)
-                let lockDist = CGFloat(cfg.lockDistance)
-                let inLockZone = (dy < -(lockDist - CGFloat(cfg.lockSize))) && (abs(dx) < CGFloat(cfg.lockSize) * 1.45)
+                let lockDist = effLockDist
+                let inLockZone = (dy < -(lockDist - effLockSize)) && (abs(dx) < effLockSize * 1.45)
                 overLock = inLockZone
 
                 if inLockZone {
@@ -530,7 +534,7 @@ struct AnalogStickView: View {
                     sprintLocked = false
                 }
 
-                let clamped = min(dist, CGFloat(cfg.radius))
+                let clamped = min(dist, effRadius)
                 let angle = atan2(dy, dx)
                 let ox = cos(angle) * clamped
                 let oy = sin(angle) * clamped
@@ -547,8 +551,8 @@ struct AnalogStickView: View {
     }
 
     var body: some View {
-        let r = CGFloat(cfg.radius)
-        let lockR = CGFloat(cfg.lockSize)
+        let r = effRadius
+        let lockR = effLockSize
         let showLock = editMode || isDragging || sprintLocked
 
         ZStack {
@@ -568,7 +572,7 @@ struct AnalogStickView: View {
                         .font(.system(size: max(12, lockR * 0.72), weight: .bold))
                         .foregroundColor(.white)
                 }
-                .offset(y: -CGFloat(cfg.lockDistance))
+                .offset(y: -effLockDist)
                 .onTapGesture {
                     if !editMode && sprintLocked {
                         sprintLocked = false
@@ -614,8 +618,11 @@ struct UtilityWheelView: View {
     @State private var expanded = false
     @State private var activeSlot: Slot = .none
 
+    private var uiScale: CGFloat { geoSize.height < 520 ? 0.68 : 1.0 }
+    private var effSize: CGFloat { CGFloat(cfg.size) * uiScale }
+
     private func slotOffset(_ slot: Slot) -> CGSize {
-        let d: CGFloat = CGFloat(cfg.size) * 1.18
+        let d: CGFloat = effSize * 1.18
         switch slot {
         case .smoke:   return CGSize(width: -d * 0.82, height: -d * 0.72) // kiri atas
         case .frag:    return CGSize(width: 0,           height: -d * 1.05) // tengah atas
@@ -669,7 +676,7 @@ struct UtilityWheelView: View {
 
     private func slotBubble(_ slot: Slot, icon: String, label: String, color: Color) -> some View {
         let active = activeSlot == slot
-        let s: CGFloat = CGFloat(cfg.size) * 0.84
+        let s: CGFloat = effSize * 0.84
         return VStack(spacing: 1) {
             Image(systemName: icon)
                 .font(.system(size: s * 0.40, weight: .bold))
@@ -686,7 +693,7 @@ struct UtilityWheelView: View {
     }
 
     var body: some View {
-        let s = CGFloat(cfg.size)
+        let s = effSize
         ZStack {
             if expanded && !editMode {
                 slotBubble(.smoke,   icon: "smoke.fill",     label: "SMOKE", color: .gray)
@@ -757,7 +764,9 @@ struct TouchButtonView: View {
     }
 
     var body: some View {
-        let iconSize: CGFloat = max(16, cfg.size * 0.37)
+        let uiScale: CGFloat = geoSize.height < 520 ? 0.68 : 1.0
+        let effSize: CGFloat = CGFloat(cfg.size) * uiScale
+        let iconSize: CGFloat = max(14, effSize * 0.37)
         VStack(spacing: 1) {
             Image(systemName: cfg.icon)
                 .font(.system(size: iconSize, weight: .semibold))
@@ -768,7 +777,7 @@ struct TouchButtonView: View {
                     .foregroundColor(.yellow)
             }
         }
-        .frame(width: cfg.size, height: cfg.size)
+        .frame(width: effSize, height: effSize)
         .background(Circle().fill(fillColor))
         .overlay(Circle().stroke(strokeColor, lineWidth: isSelected ? 3 : 1.4))
         .transaction { $0.animation = nil }
@@ -1075,8 +1084,11 @@ struct ContentView: View {
                 .position(x: geo.size.width / 2, y: 28)
 
                 if editMode, let sid = selectedId {
-                    EditBarView(layout: $layout, selectedId: sid, onSave: { Self.saveLayout(layout) })
-                        .position(x: geo.size.width / 2, y: 74)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        EditBarView(layout: $layout, selectedId: sid, onSave: { Self.saveLayout(layout) })
+                    }
+                    .frame(maxWidth: geo.size.width - 24)
+                    .position(x: geo.size.width / 2, y: 74)
                 }
 
                 if let tag = server.updateTag, let url = server.updateURL {
