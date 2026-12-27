@@ -7,6 +7,71 @@ import CoreMotion
 //   type 1: [1..5] f32 LE dx, [5..9] f32 LE dy
 //   type 2: [1] u8 code (Windows VK, or 1=LMB, 2=RMB), [2] u8 down (1/0)
 
+// Receives MJPEG frames ([u32 LE len][jpeg bytes]) from PC over USB port 45679
+final class ScreenReceiver: ObservableObject {
+    @Published var frame: UIImage? = nil
+    @Published var enabled: Bool = true
+
+    private var listener: NWListener?
+    private var conn: NWConnection?
+    private var rxBuf = Data()
+    private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
+    private let port: NWEndpoint.Port = 45679
+
+    func start() {
+        guard listener == nil else { return }
+        let params = NWParameters.tcp
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+        guard let l = try? NWListener(using: params, on: port) else { return }
+        l.newConnectionHandler = { [weak self] newConn in
+            guard let self else { return }
+            self.conn?.cancel()
+            self.conn = newConn
+            self.rxBuf.removeAll(keepingCapacity: true)
+            newConn.start(queue: self.queue)
+            self.receiveNext(on: newConn)
+        }
+        l.start(queue: queue)
+        listener = l
+    }
+
+    private func receiveNext(on c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, err in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.rxBuf.append(data)
+                self.drainFrames()
+            }
+            if isComplete || err != nil {
+                DispatchQueue.main.async { self.frame = nil }
+                return
+            }
+            self.receiveNext(on: c)
+        }
+    }
+
+    private func drainFrames() {
+        while rxBuf.count >= 4 {
+            let len = rxBuf.withUnsafeBytes { raw -> Int in
+                let v = raw.loadUnaligned(as: UInt32.self)
+                return Int(UInt32(littleEndian: v))
+            }
+            if len <= 0 || len > 4_000_000 {
+                rxBuf.removeAll(keepingCapacity: true)
+                return
+            }
+            if rxBuf.count < 4 + len { return }
+            let jpg = rxBuf.subdata(in: 4..<(4 + len))
+            rxBuf.removeSubrange(0..<(4 + len))
+            if enabled, let img = UIImage(data: jpg) {
+                DispatchQueue.main.async { self.frame = img }
+            }
+        }
+    }
+}
+
 final class PadServer: ObservableObject {
     @Published var connected = false
     @Published var gyroEnabled = true
@@ -592,6 +657,7 @@ struct EditBarView: View {
 
 struct SettingsSheetView: View {
     @ObservedObject var server: PadServer
+    @ObservedObject var video: ScreenReceiver
     @Binding var layout: PadLayout
     let onSave: () -> Void
     let onReset: () -> Void
@@ -600,6 +666,10 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationView {
             Form {
+                Section("Layar PC") {
+                    Toggle("Tampilkan Layar PC (Mirror)", isOn: $video.enabled)
+                }
+
                 Section("Gyro & Aim") {
                     Toggle("Aktifkan Gyro", isOn: $server.gyroEnabled)
                     VStack(alignment: .leading) {
@@ -732,6 +802,7 @@ struct TopBarView: View {
 
 struct ContentView: View {
     @StateObject private var server = PadServer()
+    @StateObject private var video = ScreenReceiver()
     @State private var layout: PadLayout = Self.loadLayout()
     @State private var editMode = false
     @State private var showSettings = false
@@ -758,7 +829,19 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color(white: 0.08)
+                Color(white: 0.08).ignoresSafeArea()
+
+                if video.enabled, let img = video.frame {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .ignoresSafeArea()
+                }
+
+                // Transparent aim swipe layer behind buttons & analog
+                Color.clear
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .gesture(touchAimGesture)
@@ -836,6 +919,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheetView(
                 server: server,
+                video: video,
                 layout: $layout,
                 onSave: { Self.saveLayout(layout) },
                 onReset: {
@@ -847,6 +931,7 @@ struct ContentView: View {
         }
         .onAppear {
             server.start()
+            video.start()
             server.checkForUpdate()
         }
     }

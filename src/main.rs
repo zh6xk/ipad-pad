@@ -5,6 +5,7 @@ use std::time::Duration;
 
 const USBMUX_ADDR: &str = "127.0.0.1:27015";
 const IPAD_PORT: u16 = 45678;
+const IPAD_VIDEO_PORT: u16 = 45679;
 
 const PKT_LEN: usize = 10;
 const PKT_HEARTBEAT: u8 = 0;
@@ -425,8 +426,94 @@ fn handle_packet(pkt: Packet, rem_x: &mut f32, rem_y: &mut f32) {
     }
 }
 
+// ---------- Low-latency PC -> iPad Screen Stream (MJPEG over USB port 45679) ----------
+// shortcut: MJPEG via ffmpeg gdigrab (~1 frame latency, simple UIImage decode); upgrade to H.264 NVENC/VTDecompressionSession if higher resolution/60+fps needed.
+fn find_ffmpeg() -> String {
+    let fallback = r"E:\AI\screenX\third_party\ffmpeg-cli\ffmpeg.exe";
+    if std::path::Path::new(fallback).exists() {
+        return fallback.to_string();
+    }
+    "ffmpeg".to_string()
+}
+
+fn extract_jpeg_frame(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let start = acc.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    if start > 0 {
+        acc.drain(..start);
+    }
+    let end = acc[2..].windows(2).position(|w| w == [0xFF, 0xD9])? + 4;
+    Some(acc.drain(..end).collect())
+}
+
+fn stream_screen_to_ipad() {
+    let ffmpeg = find_ffmpeg();
+    loop {
+        let mut stream = match connect_ipad_over_usb(IPAD_VIDEO_PORT) {
+            Ok(s) => s,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(1200));
+                continue;
+            }
+        };
+        println!("[VIDEO] Screen mirror connected (port {IPAD_VIDEO_PORT}).");
+        let mut child = match std::process::Command::new(&ffmpeg)
+            .args([
+                "-loglevel", "quiet",
+                "-f", "gdigrab",
+                "-framerate", "45",
+                "-i", "desktop",
+                "-vf", "scale=1280:-2",
+                "-c:v", "mjpeg",
+                "-q:v", "6",
+                "-f", "image2pipe",
+                "-",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[VIDEO] ffmpeg gagal dijalankan: {e}");
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+        };
+
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut acc = Vec::with_capacity(256 * 1024);
+            let mut chunk = [0u8; 65536];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&chunk[..n]);
+                        let mut disconnected = false;
+                        while let Some(frame) = extract_jpeg_frame(&mut acc) {
+                            let len = (frame.len() as u32).to_le_bytes();
+                            if stream.write_all(&len).is_err() || stream.write_all(&frame).is_err() {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        if disconnected {
+                            break;
+                        }
+                        if acc.len() > 4 * 1024 * 1024 {
+                            acc.clear();
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("[VIDEO] Screen mirror disconnected.");
+    }
+}
+
 fn main() {
-    println!("ipad-pad receiver (USB via usbmuxd -> SendInput, port {IPAD_PORT})");
+    println!("ipad-pad receiver (USB via usbmuxd -> SendInput, port {IPAD_PORT}, video {IPAD_VIDEO_PORT})");
+    thread::spawn(stream_screen_to_ipad);
     let mut tried_filter_install = false;
     loop {
         match connect_ipad_over_usb(IPAD_PORT) {
@@ -489,5 +576,13 @@ mod tests {
     #[test]
     fn test_port_be() {
         assert_eq!(u16::to_be(45678), 28338);
+    }
+
+    #[test]
+    fn test_extract_jpeg_frame() {
+        let mut buf = vec![0x00, 0x11, 0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0xCC];
+        let f = extract_jpeg_frame(&mut buf).unwrap();
+        assert_eq!(f, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        assert_eq!(buf, vec![0xFF, 0xD8, 0xCC]);
     }
 }
