@@ -12,9 +12,13 @@ import CoreMedia
 // Receives raw H.264 NAL units ([u32 LE len][nal bytes]) over USB port 45679
 // and feeds them directly into Apple VideoToolbox via AVSampleBufferDisplayLayer.
 final class ScreenReceiver: ObservableObject {
+    private static let scaleModeKey = "ipadpad.video.scaleMode"
     @Published var enabled: Bool = true
-    @Published var scaleMode: String = "fit" { // "fit", "stretch", "crop"
-        didSet { applyScaleMode() }
+    @Published var scaleMode: String = UserDefaults.standard.string(forKey: "ipadpad.video.scaleMode") ?? "fit" { // "fit", "stretch", "crop"
+        didSet {
+            UserDefaults.standard.set(scaleMode, forKey: Self.scaleModeKey)
+            applyScaleMode()
+        }
     }
     let displayLayer = AVSampleBufferDisplayLayer()
 
@@ -1017,22 +1021,24 @@ struct ContentView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color(white: 0.08).ignoresSafeArea()
+        ZStack {
+            Color(white: 0.08).ignoresSafeArea()
 
-                if video.enabled {
-                    H264VideoView(layer: video.displayLayer)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .ignoresSafeArea()
-                }
-
-                // Transparent aim swipe layer behind buttons & analog
-                Color.clear
+            // Keep mirror layer outside safe-area-inset GeometryReader so iPhone gets true edge-to-edge full screen.
+            if video.enabled {
+                H264VideoView(layer: video.displayLayer)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .gesture(touchAimGesture)
+            }
+
+            GeometryReader { geo in
+                ZStack {
+                    // Transparent aim swipe layer behind buttons & analog
+                    Color.clear
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .gesture(touchAimGesture)
 
                 AnalogStickView(
                     cfg: $layout.analog,
@@ -1103,6 +1109,7 @@ struct ContentView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(Capsule().fill(Color.yellow))
                     .position(x: geo.size.width / 2, y: editMode ? 122 : 70)
+                }
                 }
             }
         }
