@@ -43,6 +43,7 @@ final class ScreenReceiver: ObservableObject {
         applyScaleMode()
         displayLayer.isOpaque = true
         displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         // Attach monotonic CMTimebase so CoreAnimation schedules frames evenly on 120Hz ProMotion VSync ticks.
         var tb: CMTimebase?
         if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr,
@@ -54,7 +55,8 @@ final class ScreenReceiver: ObservableObject {
         }
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
-            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            // Lock ProMotion strictly at 120Hz (no mid-game 120->80->120 drops).
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         }
         displayLink?.add(to: .main, forMode: .common)
     }
@@ -221,10 +223,10 @@ final class ScreenReceiver: ObservableObject {
         }
         guard bStatus == kCMBlockBufferNoErr, let block = blockBuf else { return }
 
-        // Smooth 120Hz frame pacing with capped 10–35ms jitter cushion (no USB burst judder, no latency drift).
+        // Smooth 120Hz jitter cushion (~22ms target, resync only on real stalls/buildup >60ms).
         let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
-        if nextPts < now || nextPts > now + 0.035 {
-            nextPts = now + 0.010
+        if nextPts < now - 0.008 || nextPts > now + 0.060 {
+            nextPts = now + 0.022
         }
         let pts = CMTime(seconds: nextPts, preferredTimescale: 120_000)
         nextPts += frameInterval
@@ -250,7 +252,7 @@ final class ScreenReceiver: ObservableObject {
         guard sStatus == noErr, let sb = sampleBuf else { return }
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
-            nextPts = now + 0.010
+            nextPts = now + 0.022
         }
         displayLayer.enqueue(sb)
     }
