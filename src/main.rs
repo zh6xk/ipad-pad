@@ -487,7 +487,8 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
             "-probesize", "32",
             "-analyzeduration", "0",
             "-filter_threads", "4",
-            "-filter_complex", "ddagrab=framerate=60:draw_mouse=1,hwdownload,format=bgra,format=nv12",
+            // Oversample at 120Hz then lock strictly to 60fps -> laser-even 16.6667ms frame pacing (fixes ddagrab=60 jitter).
+            "-filter_complex", "ddagrab=framerate=120:draw_mouse=1,hwdownload,format=bgra,format=nv12,fps=60",
             "-c:v", "h264_nvenc",
             "-preset", "p1",
             "-tune", "ull",
@@ -522,7 +523,7 @@ fn stream_screen_to_ipad() {
                 continue;
             }
         };
-        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, 60fps 45Mbps CBR zero-delay).");
+        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, 120->60fps locked 45Mbps CBR).");
 
         // Keep TCP socket open across DXGI_ERROR_ACCESS_LOST (887a0026) restarts (Alt+Tab / fullscreen / UAC).
         let mut socket_alive = true;
