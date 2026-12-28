@@ -502,9 +502,9 @@ fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
             "-bf", "0",
             "-g", "60",
             "-rc", "cbr",
-            "-b:v", "45M",
-            "-maxrate", "45M",
-            "-bufsize", "1500k",
+            "-b:v", "60M",
+            "-maxrate", "60M",
+            "-bufsize", "3000k",
             "-flush_packets", "1",
             "-f", "h264",
             "-",
@@ -523,7 +523,7 @@ fn stream_screen_to_ipad() {
                 continue;
             }
         };
-        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, 120fps locked 45Mbps CBR).");
+        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, 120fps locked 60Mbps CBR).");
 
         // Keep TCP socket open across DXGI_ERROR_ACCESS_LOST (887a0026) restarts (Alt+Tab / fullscreen / UAC).
         let mut socket_alive = true;
