@@ -800,6 +800,7 @@ struct TouchButtonView: View {
     let cfg: PadButtonConfig
     let editMode: Bool
     let isSelected: Bool
+    var isActive: Bool = false
     let geoSize: CGSize
     let onPress: (Bool) -> Void
     let onSelect: () -> Void
@@ -811,14 +812,16 @@ struct TouchButtonView: View {
         if editMode {
             return isSelected ? Color.orange.opacity(0.55) : Color.white.opacity(0.18)
         }
-        return isDown ? Color.yellow.opacity(0.68) : Color.black.opacity(0.42)
+        if isDown { return Color.yellow.opacity(0.68) }
+        return isActive ? Color.orange.opacity(0.45) : Color.black.opacity(0.42)
     }
 
     private var strokeColor: Color {
         if editMode {
             return isSelected ? Color.orange : Color.white.opacity(0.55)
         }
-        return isDown ? Color.yellow : Color.white.opacity(0.42)
+        if isDown { return Color.yellow }
+        return isActive ? Color.yellow : Color.white.opacity(0.42)
     }
 
     private var editDragGesture: some Gesture {
@@ -1094,6 +1097,8 @@ struct ContentView: View {
     @State private var editMode = false
     @State private var showSettings = false
     @State private var selectedId: String? = nil
+    @State private var activeWeaponId: String? = nil
+    @State private var heldWeaponKey: [String: UInt8] = [:]
     @State private var lastAimTranslation: CGSize? = nil
     private static let layoutKey = "ipadpad.layout.v3"
 
@@ -1185,12 +1190,36 @@ struct ContentView: View {
 
                     ForEach(layout.buttons.indices, id: \.self) { idx in
                         let id = layout.buttons[idx].id
+                        let isWeaponSlot = (id == "wep1" || id == "wep2")
                         TouchButtonView(
                             cfg: layout.buttons[idx],
                             editMode: editMode,
                             isSelected: selectedId == id,
+                            isActive: isWeaponSlot && activeWeaponId == id,
                             geoSize: geo.size,
-                            onPress: { down in server.sendButton(code: layout.buttons[idx].code, down: down) },
+                            onPress: { down in
+                                let defaultCode = layout.buttons[idx].code
+                                if isWeaponSlot {
+                                    if down {
+                                        // Tap active weapon slot again -> send 'X' (0x58) to holster/unarmed; otherwise draw slot.
+                                        let codeToSend: UInt8
+                                        if activeWeaponId == id {
+                                            codeToSend = 0x58 // 'X' = holster/hands in PUBG PC
+                                            activeWeaponId = nil
+                                        } else {
+                                            codeToSend = defaultCode
+                                            activeWeaponId = id
+                                        }
+                                        heldWeaponKey[id] = codeToSend
+                                        server.sendButton(code: codeToSend, down: true)
+                                    } else {
+                                        let upCode = heldWeaponKey.removeValue(forKey: id) ?? defaultCode
+                                        server.sendButton(code: upCode, down: false)
+                                    }
+                                } else {
+                                    server.sendButton(code: defaultCode, down: down)
+                                }
+                            },
                             onSelect: { selectedId = id },
                             onMove: { loc in
                                 layout.buttons[idx].x = min(0.96, max(0.04, loc.x / geo.size.width))
