@@ -761,6 +761,58 @@ struct HoldWheelButtonView: View {
     }
 }
 
+// Direct UIKit touch handler: fires touchesBegan on the exact hardware touch-down frame
+// (zero SwiftUI gesture arbitration / delay, full multi-touch alongside analog & aim).
+struct RawTouchButtonOverlay: UIViewRepresentable {
+    let onTouch: (Bool) -> Void
+
+    final class TouchView: UIView {
+        var onTouch: ((Bool) -> Void)?
+        private var activeTouches = Set<UITouch>()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isMultipleTouchEnabled = true
+            isExclusiveTouch = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            let wasEmpty = activeTouches.isEmpty
+            activeTouches.formUnion(touches)
+            if wasEmpty && !activeTouches.isEmpty {
+                onTouch?(true)
+            }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            activeTouches.subtract(touches)
+            if activeTouches.isEmpty {
+                onTouch?(false)
+            }
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            activeTouches.subtract(touches)
+            if activeTouches.isEmpty {
+                onTouch?(false)
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> TouchView {
+        let v = TouchView()
+        v.onTouch = onTouch
+        return v
+    }
+
+    func updateUIView(_ uiView: TouchView, context: Context) {
+        uiView.onTouch = onTouch
+    }
+}
+
 struct TouchButtonView: View {
     let cfg: PadButtonConfig
     let editMode: Bool
@@ -786,22 +838,11 @@ struct TouchButtonView: View {
         return isDown ? Color.yellow : Color.white.opacity(0.42)
     }
 
-    private var buttonGesture: some Gesture {
+    private var editDragGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                if editMode {
-                    onSelect()
-                    onMove(value.location)
-                } else if !isDown {
-                    onPress(true)
-                    isDown = true
-                }
-            }
-            .onEnded { _ in
-                if !editMode && isDown {
-                    onPress(false)
-                    isDown = false
-                }
+                onSelect()
+                onMove(value.location)
             }
     }
 
@@ -809,22 +850,35 @@ struct TouchButtonView: View {
         let uiScale: CGFloat = geoSize.height < 520 ? 0.68 : 1.0
         let effSize: CGFloat = CGFloat(cfg.size) * uiScale
         let iconSize: CGFloat = max(14, effSize * 0.40)
-        VStack(spacing: 1) {
-            Image(systemName: cfg.icon)
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundColor(.white)
-            if editMode {
-                Text(KeyBindings.shortName(for: cfg.code))
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.yellow)
+        ZStack {
+            VStack(spacing: 1) {
+                Image(systemName: cfg.icon)
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(.white)
+                if editMode {
+                    Text(KeyBindings.shortName(for: cfg.code))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.yellow)
+                }
+            }
+            .frame(width: effSize, height: effSize)
+            .background(Circle().fill(fillColor))
+            .overlay(Circle().stroke(strokeColor, lineWidth: isSelected ? 3 : 1.4))
+            .allowsHitTesting(false)
+
+            if !editMode {
+                RawTouchButtonOverlay { down in
+                    onPress(down)
+                    isDown = down
+                }
+                .frame(width: effSize, height: effSize)
+                .clipShape(Circle())
             }
         }
-        .frame(width: effSize, height: effSize)
-        .background(Circle().fill(fillColor))
-        .overlay(Circle().stroke(strokeColor, lineWidth: isSelected ? 3 : 1.4))
+        .contentShape(Circle())
         .transaction { $0.animation = nil }
         .position(x: cfg.x * geoSize.width, y: cfg.y * geoSize.height)
-        .gesture(buttonGesture)
+        .gesture(editMode ? editDragGesture : nil)
     }
 }
 
