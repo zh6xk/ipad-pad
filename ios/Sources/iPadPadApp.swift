@@ -368,15 +368,22 @@ final class PadServer: ObservableObject {
         let params = NWParameters.tcp
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
+            tcp.enableKeepalive = true
         }
         guard let l = try? NWListener(using: params, on: port) else { return }
         l.newConnectionHandler = { [weak self] newConn in
             guard let self else { return }
+            self.conn?.stateUpdateHandler = nil
             self.conn?.cancel()
             self.conn = newConn
-            newConn.stateUpdateHandler = { [weak self] state in
+            newConn.stateUpdateHandler = { [weak self, weak newConn] state in
+                guard let self, let newConn else { return }
+                let isReady = (state == .ready)
                 DispatchQueue.main.async {
-                    self?.connected = (state == .ready)
+                    guard self.conn === newConn else { return }
+                    if self.connected != isReady {
+                        self.connected = isReady
+                    }
                 }
             }
             newConn.start(queue: self.queue)

@@ -591,16 +591,19 @@ fn main() {
     println!("ipad-pad receiver (USB via usbmuxd -> SendInput, port {IPAD_PORT}, video {IPAD_VIDEO_PORT})");
     thread::spawn(stream_screen_to_ipad);
     let mut tried_filter_install = false;
+    let mut fast_charge_applied = 0usize;
     loop {
         match connect_ipad_over_usb(IPAD_PORT) {
             Ok(mut stream) => {
-                let fc = win::apply_apple_fast_charge(true);
-                if fc == 0 && !tried_filter_install {
-                    tried_filter_install = true;
-                    println!("[FAST CHARGE] Filter libusb0 belum aktif - memicu installer otomatis (UAC)...");
-                    win::ensure_fast_charge_filter();
+                if fast_charge_applied == 0 {
+                    fast_charge_applied = win::apply_apple_fast_charge(true);
+                    if fast_charge_applied == 0 && !tried_filter_install {
+                        tried_filter_install = true;
+                        println!("[FAST CHARGE] Filter libusb0 belum aktif - memicu installer otomatis (UAC)...");
+                        win::ensure_fast_charge_filter();
+                    }
                 }
-                println!("[CONNECTED] iPad USB stream active (TCP_NODELAY, fast_charge_devices={fc}).");
+                println!("[CONNECTED] iPad USB stream active (TCP_NODELAY, fast_charge_devices={fast_charge_applied}).");
                 let mut buf = [0u8; PKT_LEN];
                 let (mut rem_x, mut rem_y) = (0.0f32, 0.0f32);
                 loop {
@@ -612,6 +615,7 @@ fn main() {
                         handle_packet(pkt, &mut rem_x, &mut rem_y);
                     }
                 }
+                thread::sleep(Duration::from_millis(800));
             }
             Err(e) => {
                 eprintln!("[WAITING] {e}");
