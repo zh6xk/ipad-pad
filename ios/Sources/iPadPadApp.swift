@@ -4,6 +4,7 @@ import CoreMotion
 import AVFoundation
 import CoreMedia
 import QuartzCore
+import VideoToolbox
 import UIKit
 
 // Wire protocol (10 bytes, matches src/main.rs):
@@ -11,8 +12,8 @@ import UIKit
 //   type 1: [1..5] f32 LE dx, [5..9] f32 LE dy
 //   type 2: [1] u8 code (Windows VK, or 1=LMB, 2=RMB), [2] u8 down (1/0)
 
-// Receives raw H.264 NAL units ([u32 LE len][nal bytes]) over USB port 45679
-// and feeds them directly into Apple VideoToolbox via AVSampleBufferDisplayLayer.
+// Direct hardware H.264 decoder (VTDecompressionSession -> IOSurface CVPixelBuffer -> CALayer on 120Hz CADisplayLink).
+// Bypasses AVSampleBufferDisplayLayer's media queue & CMTimebase for zero-freeze, VSync-locked smoothness.
 final class ScreenReceiver: ObservableObject {
     private static let scaleModeKey = "ipadpad.video.scaleMode"
     @Published var enabled: Bool = true
@@ -22,7 +23,7 @@ final class ScreenReceiver: ObservableObject {
             applyScaleMode()
         }
     }
-    let displayLayer = AVSampleBufferDisplayLayer()
+    let displayLayer = CALayer()
 
     private var listener: NWListener?
     private var conn: NWConnection?
@@ -32,15 +33,20 @@ final class ScreenReceiver: ObservableObject {
     private var sps: Data? = nil
     private var pps: Data? = nil
     private var formatDesc: CMVideoFormatDescription? = nil
+    private var session: VTDecompressionSession? = nil
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
+
     private var displayLink: CADisplayLink?
+    private let frameLock = NSLock()
+    private var latestBuffer: CVPixelBuffer? = nil
+    private var hasNewFrame = false
 
     init() {
-        applyScaleMode()
         displayLayer.isOpaque = true
         displayLayer.backgroundColor = UIColor.black.cgColor
-        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        displayLayer.masksToBounds = true
+        applyScaleMode()
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
             displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
@@ -48,21 +54,51 @@ final class ScreenReceiver: ObservableObject {
         displayLink?.add(to: .main, forMode: .common)
     }
 
-    @objc private func onVSync() {}
+    @objc private func onVSync() {
+        frameLock.lock()
+        guard hasNewFrame, let pb = latestBuffer else {
+            frameLock.unlock()
+            return
+        }
+        hasNewFrame = false
+        frameLock.unlock()
+
+        if let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            displayLayer.contents = surface
+            CATransaction.commit()
+        }
+    }
 
     deinit {
         displayLink?.invalidate()
+        invalidateSession()
+    }
+
+    private func invalidateSession() {
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+            session = nil
+        }
     }
 
     private func applyScaleMode() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         switch scaleMode {
-        case "stretch": displayLayer.videoGravity = .resize
-        case "crop":    displayLayer.videoGravity = .resizeAspectFill
-        default:        displayLayer.videoGravity = .resizeAspect
+        case "stretch": displayLayer.contentsGravity = .resize
+        case "crop":    displayLayer.contentsGravity = .resizeAspectFill
+        default:        displayLayer.contentsGravity = .resizeAspect
         }
         CATransaction.commit()
+    }
+
+    fileprivate func handleDecodedBuffer(_ pb: CVPixelBuffer) {
+        frameLock.lock()
+        latestBuffer = pb
+        hasNewFrame = true
+        frameLock.unlock()
     }
 
     func start() {
@@ -81,7 +117,17 @@ final class ScreenReceiver: ObservableObject {
             self.sps = nil
             self.pps = nil
             self.formatDesc = nil
-            DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
+            self.invalidateSession()
+            self.frameLock.lock()
+            self.latestBuffer = nil
+            self.hasNewFrame = false
+            self.frameLock.unlock()
+            DispatchQueue.main.async {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.displayLayer.contents = nil
+                CATransaction.commit()
+            }
             newConn.start(queue: self.queue)
             self.receiveNext(on: newConn)
         }
@@ -97,7 +143,7 @@ final class ScreenReceiver: ObservableObject {
                 self.drainNALs()
             }
             if isComplete || err != nil {
-                DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
+                self.invalidateSession()
                 return
             }
             self.receiveNext(on: c)
@@ -140,21 +186,21 @@ final class ScreenReceiver: ObservableObject {
         case 7:
             if sps != nal {
                 sps = nal
-                rebuildFormatDesc()
+                rebuildFormatAndSession()
             }
         case 8:
             if pps != nal {
                 pps = nal
-                rebuildFormatDesc()
+                rebuildFormatAndSession()
             }
         case 1, 5:
-            enqueueSlice(nal)
+            decodeSlice(nal)
         default:
             break
         }
     }
 
-    private func rebuildFormatDesc() {
+    private func rebuildFormatAndSession() {
         guard let sps, let pps else { return }
         var desc: CMVideoFormatDescription?
         let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
@@ -173,14 +219,39 @@ final class ScreenReceiver: ObservableObject {
                 )
             }
         }
-        if status == noErr {
-            formatDesc = desc
+        guard status == noErr, let desc else { return }
+        formatDesc = desc
+        invalidateSession()
+
+        let pixelAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        ]
+        var callbackRecord = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: { refCon, _, status, _, imageBuffer, _, _ in
+                guard status == noErr, let pb = imageBuffer, let refCon else { return }
+                let receiver = Unmanaged<ScreenReceiver>.fromOpaque(refCon).takeUnretainedValue()
+                receiver.handleDecodedBuffer(pb)
+            },
+            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        var newSession: VTDecompressionSession?
+        let vtStatus = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: desc,
+            decoderSpecification: nil,
+            imageBufferAttributes: pixelAttrs as CFDictionary,
+            outputCallback: &callbackRecord,
+            decompressionSessionOut: &newSession
+        )
+        if vtStatus == noErr, let s = newSession {
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            session = s
         }
     }
 
-    private func enqueueSlice(_ nal: Data) {
-        guard let desc = formatDesc else { return }
-        // Reuse preallocated AVCC buffer to avoid heap churn at 120fps.
+    private func decodeSlice(_ nal: Data) {
+        guard let desc = formatDesc, let s = session else { return }
         avccBuf.removeAll(keepingCapacity: true)
         var beLen = UInt32(nal.count).bigEndian
         withUnsafeBytes(of: &beLen) { avccBuf.append(contentsOf: $0) }
@@ -223,29 +294,23 @@ final class ScreenReceiver: ObservableObject {
             sampleBufferOut: &sampleBuf
         )
         guard sStatus == noErr, let sb = sampleBuf else { return }
-        // DisplayImmediately avoids CMTimebase drift freezes on static/idle screens (Explorer, Alt+Tab).
-        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
-           CFArrayGetCount(arr) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        // Zero frame spacing / zero queue: enqueue directly on high-priority video thread with DisplayImmediately.
-        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
-            displayLayer.flush()
-        }
-        displayLayer.enqueue(sb)
+
+        var flagsOut: VTDecodeInfoFlags = []
+        VTDecompressionSessionDecodeFrame(
+            s,
+            sampleBuffer: sb,
+            flags: [._EnableAsynchronousDecompression],
+            frameRefcon: nil,
+            infoFlagsOut: &flagsOut
+        )
     }
 }
 
 struct H264VideoView: UIViewRepresentable {
-    let layer: AVSampleBufferDisplayLayer
+    let layer: CALayer
 
     final class ContainerView: UIView {
-        var displayLayer: AVSampleBufferDisplayLayer?
+        var displayLayer: CALayer?
         override func layoutSubviews() {
             super.layoutSubviews()
             CATransaction.begin()
