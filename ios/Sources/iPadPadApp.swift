@@ -35,6 +35,8 @@ final class ScreenReceiver: ObservableObject {
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
     private var displayLink: CADisplayLink?
+    private let sampleLock = NSLock()
+    private var pendingSamples: [CMSampleBuffer] = []
 
     init() {
         applyScaleMode()
@@ -43,13 +45,35 @@ final class ScreenReceiver: ObservableObject {
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
-            // Lock ProMotion strictly at 120Hz (no mid-game 120->80->120 drops).
             displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         }
         displayLink?.add(to: .main, forMode: .common)
     }
 
-    @objc private func onVSync() {}
+    // True VSync pacing: pop strictly 1 H.264 frame per 120Hz display refresh tick (freeze-proof, no CMTimebase drift).
+    @objc private func onVSync() {
+        sampleLock.lock()
+        guard !pendingSamples.isEmpty else {
+            sampleLock.unlock()
+            return
+        }
+        let batch: [CMSampleBuffer]
+        if pendingSamples.count > 4 {
+            // Catch up cleanly in decode order if USB delivered a burst so latency never piles up.
+            batch = pendingSamples
+            pendingSamples.removeAll(keepingCapacity: true)
+        } else {
+            batch = [pendingSamples.removeFirst()]
+        }
+        sampleLock.unlock()
+
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            displayLayer.flush()
+        }
+        for sb in batch {
+            displayLayer.enqueue(sb)
+        }
+    }
 
     deinit {
         displayLink?.invalidate()
@@ -82,6 +106,9 @@ final class ScreenReceiver: ObservableObject {
             self.sps = nil
             self.pps = nil
             self.formatDesc = nil
+            self.sampleLock.lock()
+            self.pendingSamples.removeAll(keepingCapacity: true)
+            self.sampleLock.unlock()
             DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
             newConn.start(queue: self.queue)
             self.receiveNext(on: newConn)
@@ -234,10 +261,10 @@ final class ScreenReceiver: ObservableObject {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
         }
-        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
-            displayLayer.flush()
-        }
-        displayLayer.enqueue(sb)
+        // Queue for VSync-paced presentation in onVSync() (avoids USB burst judder & CMTimebase freezes).
+        sampleLock.lock()
+        pendingSamples.append(sb)
+        sampleLock.unlock()
     }
 }
 
