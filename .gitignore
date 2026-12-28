@@ -3,7 +3,3 @@
 /ios/iPadPad.xcodeproj
 /ios/Payload
 /ios/*.ipa
-
-ui/node_modules/
-ui/src-tauri/target/
-
