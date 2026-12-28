@@ -32,9 +32,6 @@ final class ScreenReceiver: ObservableObject {
     private var sps: Data? = nil
     private var pps: Data? = nil
     private var formatDesc: CMVideoFormatDescription? = nil
-    private var timebase: CMTimebase? = nil
-    private var nextPts: Double = 0
-    private let frameInterval: Double = 1.0 / 120.0
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
     private var displayLink: CADisplayLink?
@@ -44,15 +41,6 @@ final class ScreenReceiver: ObservableObject {
         displayLayer.isOpaque = true
         displayLayer.backgroundColor = UIColor.black.cgColor
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
-        // Attach monotonic CMTimebase so CoreAnimation schedules frames evenly on 120Hz ProMotion VSync ticks.
-        var tb: CMTimebase?
-        if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr,
-           let tb {
-            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            CMTimebaseSetRate(tb, rate: 1.0)
-            displayLayer.controlTimebase = tb
-            timebase = tb
-        }
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
             // Lock ProMotion strictly at 120Hz (no mid-game 120->80->120 drops).
@@ -94,7 +82,6 @@ final class ScreenReceiver: ObservableObject {
             self.sps = nil
             self.pps = nil
             self.formatDesc = nil
-            self.nextPts = 0
             DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
             newConn.start(queue: self.queue)
             self.receiveNext(on: newConn)
@@ -223,19 +210,6 @@ final class ScreenReceiver: ObservableObject {
         }
         guard bStatus == kCMBlockBufferNoErr, let block = blockBuf else { return }
 
-        // Smooth 120Hz jitter cushion (~22ms target, resync only on real stalls/buildup >60ms).
-        let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
-        if nextPts < now - 0.008 || nextPts > now + 0.060 {
-            nextPts = now + 0.022
-        }
-        let pts = CMTime(seconds: nextPts, preferredTimescale: 120_000)
-        nextPts += frameInterval
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 120),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-
         var sampleBuf: CMSampleBuffer?
         var sampleSize = totalLen
         let sStatus = CMSampleBufferCreateReady(
@@ -243,16 +217,25 @@ final class ScreenReceiver: ObservableObject {
             dataBuffer: block,
             formatDescription: desc,
             sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuf
         )
         guard sStatus == noErr, let sb = sampleBuf else { return }
+        // DisplayImmediately avoids CMTimebase drift freezes on static/idle screens (Explorer, Alt+Tab).
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(arr) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
-            nextPts = now + 0.022
         }
         displayLayer.enqueue(sb)
     }
