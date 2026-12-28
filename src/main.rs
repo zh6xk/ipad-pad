@@ -462,19 +462,25 @@ fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Pops one complete Annex-B NAL payload (WITHOUT start code prefix) from `acc`.
-fn extract_h264_nal(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let (s_pos, s_len) = find_start_code(acc, 0)?;
+/// Pops one complete Annex-B NAL slice range `(start, end)` from `acc[cursor..]` without shifting memory.
+fn next_h264_nal(acc: &[u8], cursor: &mut usize) -> Option<(usize, usize)> {
+    let (s_pos, s_len) = find_start_code(acc, *cursor)?;
     let (e_pos, _) = find_start_code(acc, s_pos + s_len)?;
-    let nal = acc[s_pos + s_len..e_pos].to_vec();
-    acc.drain(..e_pos);
-    if nal.is_empty() { None } else { Some(nal) }
+    *cursor = e_pos;
+    let start = s_pos + s_len;
+    if start >= e_pos { None } else { Some((start, e_pos)) }
 }
 
 fn spawn_h264_ffmpeg(ffmpeg: &str) -> std::io::Result<std::process::Child> {
     // Ultra-low-latency hardware path: DXGI Desktop Duplication (ddagrab) -> NVENC H.264 (zero-delay, no B-frames, native res).
-    std::process::Command::new(ffmpeg)
-        .args([
+    let mut cmd = std::process::Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // HIGH_PRIORITY_CLASS (0x80) prevents fullscreen games from starving capture/encode pacing.
+        cmd.creation_flags(0x00000080);
+    }
+    cmd.args([
             "-loglevel", "error",
             "-fflags", "nobuffer",
             "-flags", "low_delay",
@@ -516,7 +522,7 @@ fn stream_screen_to_ipad() {
                 continue;
             }
         };
-        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, ULL native).");
+        println!("[VIDEO] DXGI+NVENC H.264 mirror connected (port {IPAD_VIDEO_PORT}, 120fps CBR smooth).");
 
         // Keep TCP socket open across DXGI_ERROR_ACCESS_LOST (887a0026) restarts (Alt+Tab / fullscreen / UAC).
         let mut socket_alive = true;
@@ -532,18 +538,27 @@ fn stream_screen_to_ipad() {
 
             if let Some(mut stdout) = child.stdout.take() {
                 let mut acc = Vec::with_capacity(512 * 1024);
+                let mut cursor = 0usize;
                 let mut tx_buf = Vec::with_capacity(256 * 1024);
-                let mut chunk = [0u8; 32768];
+                let mut chunk = [0u8; 65536];
                 loop {
                     match stdout.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             acc.extend_from_slice(&chunk[..n]);
                             tx_buf.clear();
-                            while let Some(nal) = extract_h264_nal(&mut acc) {
+                            while let Some((start, end)) = next_h264_nal(&acc, &mut cursor) {
                                 // Coalesce [len][nal] into one TCP write to halve packet overhead at 120fps.
+                                let nal = &acc[start..end];
                                 tx_buf.extend_from_slice(&(nal.len() as u32).to_le_bytes());
-                                tx_buf.extend_from_slice(&nal);
+                                tx_buf.extend_from_slice(nal);
+                            }
+                            if cursor == acc.len() {
+                                acc.clear();
+                                cursor = 0;
+                            } else if cursor > 256 * 1024 {
+                                acc.drain(..cursor);
+                                cursor = 0;
                             }
                             if !tx_buf.is_empty()
                                 && (stream.write_all(&tx_buf).is_err() || stream.flush().is_err())
@@ -553,6 +568,7 @@ fn stream_screen_to_ipad() {
                             }
                             if acc.len() > 8 * 1024 * 1024 {
                                 acc.clear();
+                                cursor = 0;
                             }
                         }
                     }
@@ -639,9 +655,13 @@ mod tests {
 
     #[test]
     fn test_extract_h264_nal() {
-        let mut buf = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0xAA, 0xBB, 0x00, 0x00, 0x01, 0x68, 0xCC, 0x00, 0x00, 0x00, 0x01, 0x65];
-        assert_eq!(extract_h264_nal(&mut buf), Some(vec![0x67, 0xAA, 0xBB]));
-        assert_eq!(extract_h264_nal(&mut buf), Some(vec![0x68, 0xCC]));
-        assert_eq!(buf, vec![0x00, 0x00, 0x00, 0x01, 0x65]);
+        let buf = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0xAA, 0xBB, 0x00, 0x00, 0x01, 0x68, 0xCC, 0x00, 0x00, 0x00, 0x01, 0x65];
+        let mut cursor = 0;
+        let (s1, e1) = next_h264_nal(&buf, &mut cursor).unwrap();
+        assert_eq!(&buf[s1..e1], &[0x67, 0xAA, 0xBB]);
+        let (s2, e2) = next_h264_nal(&buf, &mut cursor).unwrap();
+        assert_eq!(&buf[s2..e2], &[0x68, 0xCC]);
+        assert_eq!(next_h264_nal(&buf, &mut cursor), None);
+        assert_eq!(&buf[cursor..], &[0x00, 0x00, 0x00, 0x01, 0x65]);
     }
 }

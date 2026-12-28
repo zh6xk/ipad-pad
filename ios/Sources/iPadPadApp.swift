@@ -28,18 +28,32 @@ final class ScreenReceiver: ObservableObject {
     private var conn: NWConnection?
     private var rxBuf = Data()
     private var rxOffset = 0
+    private var avccBuf = Data(capacity: 256 * 1024)
     private var sps: Data? = nil
     private var pps: Data? = nil
     private var formatDesc: CMVideoFormatDescription? = nil
+    private var timebase: CMTimebase? = nil
+    private var nextPts: Double = 0
+    private let frameInterval: Double = 1.0 / 120.0
     private let queue = DispatchQueue(label: "ipadpad.video", qos: .userInteractive)
     private let port: NWEndpoint.Port = 45679
     private var displayLink: CADisplayLink?
 
     init() {
         applyScaleMode()
+        displayLayer.isOpaque = true
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        // Attach monotonic CMTimebase so CoreAnimation schedules frames evenly on 120Hz ProMotion VSync ticks.
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr,
+           let tb {
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+            timebase = tb
+        }
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
-            // Keep ProMotion displays locked at 120Hz instead of idling down to 60Hz.
             displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         }
         displayLink?.add(to: .main, forMode: .common)
@@ -78,6 +92,7 @@ final class ScreenReceiver: ObservableObject {
             self.sps = nil
             self.pps = nil
             self.formatDesc = nil
+            self.nextPts = 0
             DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
             newConn.start(queue: self.queue)
             self.receiveNext(on: newConn)
@@ -177,58 +192,65 @@ final class ScreenReceiver: ObservableObject {
 
     private func enqueueSlice(_ nal: Data) {
         guard let desc = formatDesc else { return }
-        var avcc = Data(capacity: 4 + nal.count)
+        // Reuse preallocated AVCC buffer to avoid heap churn at 120fps.
+        avccBuf.removeAll(keepingCapacity: true)
         var beLen = UInt32(nal.count).bigEndian
-        withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
-        avcc.append(nal)
+        withUnsafeBytes(of: &beLen) { avccBuf.append(contentsOf: $0) }
+        avccBuf.append(nal)
 
+        let totalLen = avccBuf.count
         var blockBuf: CMBlockBuffer?
-        let bStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+        let bStatus = avccBuf.withUnsafeBytes { raw -> OSStatus in
             guard let base = raw.baseAddress else { return -1 }
             var tmp: CMBlockBuffer?
             let s1 = CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault,
                 memoryBlock: nil,
-                blockLength: avcc.count,
+                blockLength: totalLen,
                 blockAllocator: kCFAllocatorDefault,
                 customBlockSource: nil,
                 offsetToData: 0,
-                dataLength: avcc.count,
+                dataLength: totalLen,
                 flags: 0,
                 blockBufferOut: &tmp
             )
             guard s1 == kCMBlockBufferNoErr, let blk = tmp else { return s1 }
-            let s2 = CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blk, offsetIntoDestination: 0, dataLength: avcc.count)
+            let s2 = CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blk, offsetIntoDestination: 0, dataLength: totalLen)
             blockBuf = blk
             return s2
         }
         guard bStatus == kCMBlockBufferNoErr, let block = blockBuf else { return }
 
+        // Smooth 120Hz frame pacing with capped 10–35ms jitter cushion (no USB burst judder, no latency drift).
+        let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        if nextPts < now || nextPts > now + 0.035 {
+            nextPts = now + 0.010
+        }
+        let pts = CMTime(seconds: nextPts, preferredTimescale: 120_000)
+        nextPts += frameInterval
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 120),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+
         var sampleBuf: CMSampleBuffer?
-        var sampleSize = avcc.count
+        var sampleSize = totalLen
         let sStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: block,
             formatDescription: desc,
             sampleCount: 1,
-            sampleTimingEntryCount: 0,
-            sampleTimingArray: nil,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuf
         )
         guard sStatus == noErr, let sb = sampleBuf else { return }
-        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
-           CFArrayGetCount(arr) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
+            nextPts = now + 0.010
         }
         displayLayer.enqueue(sb)
     }
