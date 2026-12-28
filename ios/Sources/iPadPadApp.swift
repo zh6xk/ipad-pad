@@ -4,6 +4,7 @@ import CoreMotion
 import AVFoundation
 import CoreMedia
 import QuartzCore
+import UIKit
 
 // Wire protocol (10 bytes, matches src/main.rs):
 //   [0] type: 0=heartbeat, 1=gyro, 2=button
@@ -15,7 +16,7 @@ import QuartzCore
 final class ScreenReceiver: ObservableObject {
     private static let scaleModeKey = "ipadpad.video.scaleMode"
     @Published var enabled: Bool = true
-    @Published var scaleMode: String = UserDefaults.standard.string(forKey: "ipadpad.video.scaleMode") ?? "fit" { // "fit", "stretch", "crop"
+    @Published var scaleMode: String = UserDefaults.standard.string(forKey: "ipadpad.video.scaleMode") ?? "fit" {
         didSet {
             UserDefaults.standard.set(scaleMode, forKey: Self.scaleModeKey)
             applyScaleMode()
@@ -38,7 +39,7 @@ final class ScreenReceiver: ObservableObject {
         applyScaleMode()
         displayLink = CADisplayLink(target: self, selector: #selector(onVSync))
         if #available(iOS 15.0, *) {
-            // Hint ProMotion to stay at 120Hz instead of idling down to 60Hz.
+            // Keep ProMotion displays locked at 120Hz instead of idling down to 60Hz.
             displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         }
         displayLink?.add(to: .main, forMode: .common)
@@ -51,11 +52,14 @@ final class ScreenReceiver: ObservableObject {
     }
 
     private func applyScaleMode() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         switch scaleMode {
         case "stretch": displayLayer.videoGravity = .resize
         case "crop":    displayLayer.videoGravity = .resizeAspectFill
         default:        displayLayer.videoGravity = .resizeAspect
         }
+        CATransaction.commit()
     }
 
     func start() {
@@ -130,17 +134,17 @@ final class ScreenReceiver: ObservableObject {
         guard let first = nal.first else { return }
         let nalType = first & 0x1F
         switch nalType {
-        case 7: // SPS
+        case 7:
             if sps != nal {
                 sps = nal
                 rebuildFormatDesc()
             }
-        case 8: // PPS
+        case 8:
             if pps != nal {
                 pps = nal
                 rebuildFormatDesc()
             }
-        case 1, 5: // Non-IDR / IDR slice
+        case 1, 5:
             enqueueSlice(nal)
         default:
             break
@@ -223,8 +227,7 @@ final class ScreenReceiver: ObservableObject {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
         }
-        // Enqueue directly on high-priority video queue to avoid main-thread SwiftUI latency.
-        if displayLayer.status == .failed {
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
         }
         displayLayer.enqueue(sb)
@@ -238,7 +241,10 @@ struct H264VideoView: UIViewRepresentable {
         var displayLayer: AVSampleBufferDisplayLayer?
         override func layoutSubviews() {
             super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             displayLayer?.frame = bounds
+            CATransaction.commit()
         }
     }
 
@@ -251,7 +257,10 @@ struct H264VideoView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ContainerView, context: Context) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         layer.frame = uiView.bounds
+        CATransaction.commit()
     }
 }
 
@@ -260,6 +269,7 @@ final class PadServer: ObservableObject {
     @Published var gyroEnabled = true
     @Published var sensitivity: Double = 14.0
     @Published var touchSensitivity: Double = 1.6
+    @Published var wheelSensitivity: Double = 1.8
     @Published var updateTag: String? = nil
     @Published var updateURL: URL? = nil
 
@@ -278,7 +288,7 @@ final class PadServer: ObservableObject {
     private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/zh6xk/ipad-pad/releases/latest")!
 
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
     }
 
     func start() {
@@ -307,7 +317,6 @@ final class PadServer: ObservableObject {
     private func startGyro() {
         guard motion.isDeviceMotionAvailable else { return }
         motion.deviceMotionUpdateInterval = 1.0 / 120.0
-        // Run 120Hz gyro off the main thread so it never delays SwiftUI touch buttons.
         motion.startDeviceMotionUpdates(to: gyroQueue) { [weak self] data, _ in
             guard let self, self.gyroEnabled, self.connected, let r = data?.rotationRate else { return }
             let dx = Float(-r.x * self.sensitivity)
@@ -325,15 +334,10 @@ final class PadServer: ObservableObject {
         send(bytes)
     }
 
-    func tapButton(code: UInt8) {
-        sendButton(code: code, down: true)
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.sendButton(code: code, down: false)
-        }
-    }
-
     func sendAimDelta(dx: Float, dy: Float) {
         if abs(dx) < 0.05 && abs(dy) < 0.05 { return }
+        // Guard against any sudden multi-touch jump spike.
+        guard abs(dx) < 110 && abs(dy) < 110 else { return }
         sendGyro(dx: dx, dy: dy)
     }
 
@@ -383,11 +387,12 @@ enum KeyBindings {
         var list: [KeyOption] = [
             .init(code: 1, name: "LMB (Fire)"),
             .init(code: 2, name: "RMB (ADS)"),
+            .init(code: 0x09, name: "Tab"),
             .init(code: 0x20, name: "Space"),
             .init(code: 0x10, name: "Shift"),
             .init(code: 0x11, name: "Ctrl"),
             .init(code: 0x12, name: "Alt"),
-            .init(code: 0x09, name: "Tab"),
+            .init(code: 0xC0, name: "` / ~ (Tilde)"),
             .init(code: 0x1B, name: "Esc"),
         ]
         for v: UInt8 in 0x41...0x5A {
@@ -403,6 +408,7 @@ enum KeyBindings {
         let n = all.first(where: { $0.code == code })?.name ?? "\(code)"
         if n.starts(with: "LMB") { return "LMB" }
         if n.starts(with: "RMB") { return "RMB" }
+        if n.starts(with: "`") { return "~" }
         return n
     }
 }
@@ -410,10 +416,10 @@ enum KeyBindings {
 struct PadButtonConfig: Identifiable, Codable {
     let id: String
     let label: String
-    let icon: String
+    var icon: String
     var code: UInt8
-    var x: Double   // 0..1 normalized
-    var y: Double   // 0..1 normalized
+    var x: Double
+    var y: Double
     var size: Double
 }
 
@@ -421,43 +427,80 @@ struct AnalogConfig: Codable {
     var x: Double = 0.16
     var y: Double = 0.68
     var radius: Double = 78
-    var sprintSensitivity: Double = 35 // 0..100% (higher = sprint triggers sooner)
+    var sprintSensitivity: Double = 35
     var lockSize: Double = 30
     var lockDistance: Double = 135
 }
 
-struct UtilityConfig: Codable {
-    var x: Double = 0.69
-    var y: Double = 0.88
-    var size: Double = 60
-    var smokeCode: UInt8 = 0x34   // '4'
-    var fragCode: UInt8 = 0x47    // 'G'
-    var molotovCode: UInt8 = 0x35 // '5'
+// Hold-to-open radial wheel (sends key DOWN on touch, mouse delta while dragging, key UP on release)
+struct WheelConfig: Codable {
+    var x: Double
+    var y: Double
+    var size: Double
+    var code: UInt8
 }
 
 struct PadLayout: Codable {
     var buttons: [PadButtonConfig] = DefaultLayout.pubg
     var analog: AnalogConfig = AnalogConfig()
-    var utility: UtilityConfig = UtilityConfig()
+    var utility: WheelConfig = WheelConfig(x: 0.69, y: 0.88, size: 60, code: 0x47) // 'G' hold (PUBG throwables wheel)
+    var heal: WheelConfig = WheelConfig(x: 0.19, y: 0.89, size: 58, code: 0xC0)    // '~' hold (PUBG meds wheel)
+
+    init() {}
+
+    // Backward-compatible decoder so future updates never wipe saved user layouts.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawButtons = try c.decodeIfPresent([PadButtonConfig].self, forKey: .buttons) ?? DefaultLayout.pubg
+        // Remove legacy tap-only "heal" button when upgrading to Hold Heal Wheel
+        self.buttons = rawButtons.filter { $0.id != "heal" }
+        self.analog = try c.decodeIfPresent(AnalogConfig.self, forKey: .analog) ?? AnalogConfig()
+        self.utility = try c.decodeIfPresent(WheelConfig.self, forKey: .utility) ?? WheelConfig(x: 0.69, y: 0.88, size: 60, code: 0x47)
+        self.heal = try c.decodeIfPresent(WheelConfig.self, forKey: .heal) ?? WheelConfig(x: 0.19, y: 0.89, size: 58, code: 0xC0)
+        applyMigrationsAndIcons()
+    }
+
+    mutating func applyMigrationsAndIcons() {
+        let iconMap = Dictionary(uniqueKeysWithValues: DefaultLayout.pubg.map { ($0.id, $0.icon) })
+        for i in buttons.indices {
+            if let freshIcon = iconMap[buttons[i].id] {
+                buttons[i].icon = freshIcon
+            }
+            // Fix old default bug: Tas used 'B' (0x42 = fire mode) instead of 'Tab' (0x09)
+            if buttons[i].id == "bag" && buttons[i].code == 0x42 {
+                buttons[i].code = 0x09
+            }
+        }
+    }
+
+    mutating func resetKeybindsOnly() {
+        let defaultCodes = Dictionary(uniqueKeysWithValues: DefaultLayout.pubg.map { ($0.id, $0.code) })
+        for i in buttons.indices {
+            if let code = defaultCodes[buttons[i].id] {
+                buttons[i].code = code
+            }
+        }
+        utility.code = 0x47 // 'G' hold
+        heal.code = 0xC0    // '~' hold
+    }
 }
 
 enum DefaultLayout {
     static let pubg: [PadButtonConfig] = [
-        .init(id: "fire_l", label: "Fire L", icon: "flame.fill",            code: 1,    x: 0.08, y: 0.28, size: 78),
-        .init(id: "peek_l", label: "Peek L", icon: "arrow.uturn.left",      code: 0x51, x: 0.16, y: 0.41, size: 58),
-        .init(id: "peek_r", label: "Peek R", icon: "arrow.uturn.right",     code: 0x45, x: 0.24, y: 0.41, size: 58),
-        .init(id: "bag",    label: "Tas",    icon: "bag.fill",              code: 0x42, x: 0.08, y: 0.89, size: 58),
-        .init(id: "heal",   label: "Heal",   icon: "cross.case.fill",       code: 0x37, x: 0.19, y: 0.89, size: 56),
-        .init(id: "wep1",   label: "Senj 1", icon: "1.circle.fill",         code: 0x31, x: 0.44, y: 0.89, size: 54),
-        .init(id: "wep2",   label: "Senj 2", icon: "2.circle.fill",         code: 0x32, x: 0.56, y: 0.89, size: 54),
-        .init(id: "map",    label: "Map",    icon: "map.fill",              code: 0x4D, x: 0.92, y: 0.15, size: 54),
-        .init(id: "use",    label: "Loot",   icon: "hand.point.up.fill",    code: 0x46, x: 0.72, y: 0.40, size: 58),
-        .init(id: "reload", label: "Reload", icon: "arrow.triangle.2.circlepath", code: 0x52, x: 0.79, y: 0.86, size: 58),
-        .init(id: "fire_r", label: "Fire R", icon: "scope",                 code: 1,    x: 0.83, y: 0.65, size: 108),
-        .init(id: "ads",    label: "Scope",  icon: "viewfinder.circle.fill",code: 2,    x: 0.92, y: 0.43, size: 78),
-        .init(id: "jump",   label: "Lompat", icon: "chevron.up.circle.fill",code: 0x20, x: 0.93, y: 0.72, size: 64),
-        .init(id: "crouch", label: "Jongkok",icon: "chevron.down.circle.fill",code: 0x43, x: 0.88, y: 0.88, size: 58),
-        .init(id: "prone",  label: "Tiarap", icon: "minus.circle.fill",     code: 0x5A, x: 0.73, y: 0.66, size: 54),
+        .init(id: "fire_l", label: "Fire L", icon: "flame.fill",             code: 1,    x: 0.08, y: 0.28, size: 78),
+        .init(id: "peek_l", label: "Peek L", icon: "arrow.turn.up.left",     code: 0x51, x: 0.16, y: 0.41, size: 58),
+        .init(id: "peek_r", label: "Peek R", icon: "arrow.turn.up.right",    code: 0x45, x: 0.24, y: 0.41, size: 58),
+        .init(id: "bag",    label: "Tas",    icon: "backpack.fill",          code: 0x09, x: 0.08, y: 0.89, size: 58),
+        .init(id: "wep1",   label: "Senj 1", icon: "1.square.fill",          code: 0x31, x: 0.44, y: 0.89, size: 54),
+        .init(id: "wep2",   label: "Senj 2", icon: "2.square.fill",          code: 0x32, x: 0.56, y: 0.89, size: 54),
+        .init(id: "map",    label: "Map",    icon: "map.fill",               code: 0x4D, x: 0.92, y: 0.15, size: 54),
+        .init(id: "use",    label: "Loot",   icon: "hand.tap.fill",          code: 0x46, x: 0.72, y: 0.40, size: 58),
+        .init(id: "reload", label: "Reload", icon: "arrow.clockwise",        code: 0x52, x: 0.79, y: 0.86, size: 58),
+        .init(id: "fire_r", label: "Fire R", icon: "flame.fill",             code: 1,    x: 0.83, y: 0.65, size: 108),
+        .init(id: "ads",    label: "Scope",  icon: "scope",                  code: 2,    x: 0.92, y: 0.43, size: 78),
+        .init(id: "jump",   label: "Lompat", icon: "arrow.up",               code: 0x20, x: 0.93, y: 0.72, size: 64),
+        .init(id: "crouch", label: "Jongkok",icon: "arrow.down",             code: 0x43, x: 0.88, y: 0.88, size: 58),
+        .init(id: "prone",  label: "Tiarap", icon: "arrow.down.to.line",     code: 0x5A, x: 0.73, y: 0.66, size: 54),
     ]
 }
 
@@ -483,10 +526,9 @@ struct AnalogStickView: View {
     private var effLockDist: CGFloat { CGFloat(cfg.lockDistance) * uiScale }
     private var knobRadius: CGFloat { effRadius * 0.38 }
 
-    // Higher sprintSensitivity (0..100%) => smaller forward push needed to sprint
     private var sprintThreshold: CGFloat {
         let clamped = max(0, min(100, cfg.sprintSensitivity)) / 100.0
-        return CGFloat(0.95 - clamped * 0.75) // 100% -> 0.20, 0% -> 0.95
+        return CGFloat(0.95 - clamped * 0.75)
     }
 
     private func setKey(_ vk: UInt8, _ want: Bool) {
@@ -504,12 +546,11 @@ struct AnalogStickView: View {
         let nx = dx / r
         let ny = dy / r
         let dead: CGFloat = 0.20
-        setKey(0x57, ny < -dead || sprintLocked)         // W
-        setKey(0x53, !sprintLocked && ny > dead)         // S
-        setKey(0x41, nx < -dead)                         // A
-        setKey(0x44, nx > dead)                          // D
-        let wantSprint = sprintLocked || (ny < -sprintThreshold)
-        setKey(0x10, wantSprint)                         // Shift
+        setKey(0x57, ny < -dead || sprintLocked)
+        setKey(0x53, !sprintLocked && ny > dead)
+        setKey(0x41, nx < -dead)
+        setKey(0x44, nx > dead)
+        setKey(0x10, sprintLocked || (ny < -sprintThreshold))
     }
 
     private func releaseStick() {
@@ -560,11 +601,7 @@ struct AnalogStickView: View {
                 offset = CGSize(width: ox, height: oy)
             }
             .onEnded { _ in
-                if editMode {
-                    onSave()
-                } else {
-                    releaseStick()
-                }
+                if editMode { onSave() } else { releaseStick() }
             }
     }
 
@@ -574,7 +611,6 @@ struct AnalogStickView: View {
         let showLock = editMode || isDragging || sprintLocked
 
         ZStack {
-            // Sprint Lock indicator above the analog stick
             if showLock {
                 ZStack {
                     Circle()
@@ -599,7 +635,6 @@ struct AnalogStickView: View {
                 }
             }
 
-            // Analog base & thumb knob
             Circle()
                 .fill(Color.black.opacity(0.32))
                 .frame(width: r * 2, height: r * 2)
@@ -616,58 +651,38 @@ struct AnalogStickView: View {
                 .overlay(Circle().stroke(Color.white.opacity(0.75), lineWidth: 1.8))
                 .offset(offset)
         }
+        .transaction { $0.animation = nil }
         .contentShape(Circle().inset(by: -12))
         .position(x: cfg.x * geoSize.width, y: cfg.y * geoSize.height)
         .gesture(stickGesture)
     }
 }
 
-// PUBG Mobile-style hold-and-swipe radial Utility picker (Smoke / Frag / Molotov)
-struct UtilityWheelView: View {
-    @Binding var cfg: UtilityConfig
+// Generic PUBG PC Hold-to-Open Wheel (Utility / Grenades AND Obat / Meds):
+// Touch DOWN -> holds key to open PUBG's own radial wheel.
+// Drag finger -> sends smooth mouse delta so cursor rotates around PUBG's wheel center.
+// Release -> releases key to select/equip the highlighted item.
+struct HoldWheelButtonView: View {
+    @Binding var cfg: WheelConfig
+    let icon: String
+    let label: String
+    let accent: Color
+    let wheelSensitivity: Double
     let editMode: Bool
     let isSelected: Bool
     let geoSize: CGSize
-    let onTrigger: (UInt8) -> Void
+    let onKey: (UInt8, Bool) -> Void
+    let onMouseDelta: (Float, Float) -> Void
     let onSelect: () -> Void
     let onSave: () -> Void
 
-    enum Slot: Int { case none = -1, smoke = 0, frag = 1, molotov = 2 }
-    @State private var expanded = false
-    @State private var activeSlot: Slot = .none
+    @State private var isHolding = false
+    @State private var lastTranslation: CGSize = .zero
 
     private var uiScale: CGFloat { geoSize.height < 520 ? 0.68 : 1.0 }
     private var effSize: CGFloat { CGFloat(cfg.size) * uiScale }
 
-    private func slotOffset(_ slot: Slot) -> CGSize {
-        let d: CGFloat = effSize * 1.18
-        switch slot {
-        case .smoke:   return CGSize(width: -d * 0.82, height: -d * 0.72) // kiri atas
-        case .frag:    return CGSize(width: 0,           height: -d * 1.05) // tengah atas
-        case .molotov: return CGSize(width:  d * 0.82, height: -d * 0.72) // kanan atas
-        case .none:    return .zero
-        }
-    }
-
-    private func slotCode(_ slot: Slot) -> UInt8 {
-        switch slot {
-        case .smoke:   return cfg.smokeCode
-        case .frag:    return cfg.fragCode
-        case .molotov: return cfg.molotovCode
-        case .none:    return 0
-        }
-    }
-
-    private func detectSlot(_ t: CGSize) -> Slot {
-        let dist = hypot(t.width, t.height)
-        guard dist > 22 && t.height < -8 else { return .none }
-        let angle = atan2(-t.height, t.width) * 180.0 / .pi // 0=right, 90=up, 180=left
-        if angle > 118 { return .smoke }
-        if angle < 62 { return .molotov }
-        return .frag
-    }
-
-    private var wheelGesture: some Gesture {
+    private var holdGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { val in
                 if editMode {
@@ -676,63 +691,49 @@ struct UtilityWheelView: View {
                     cfg.y = min(0.94, max(0.14, val.location.y / geoSize.height))
                     return
                 }
-                expanded = true
-                activeSlot = detectSlot(val.translation)
+                if !isHolding {
+                    onKey(cfg.code, true)
+                    isHolding = true
+                    lastTranslation = val.translation
+                    return
+                }
+                let dx = Float((val.translation.width - lastTranslation.width) * wheelSensitivity)
+                let dy = Float((val.translation.height - lastTranslation.height) * wheelSensitivity)
+                lastTranslation = val.translation
+                onMouseDelta(dx, dy)
             }
             .onEnded { _ in
                 if editMode {
                     onSave()
-                } else {
-                    if activeSlot != .none {
-                        onTrigger(slotCode(activeSlot))
-                    }
-                    expanded = false
-                    activeSlot = .none
+                } else if isHolding {
+                    onKey(cfg.code, false)
+                    isHolding = false
+                    lastTranslation = .zero
                 }
             }
     }
 
-    private func slotBubble(_ slot: Slot, icon: String, label: String, color: Color) -> some View {
-        let active = activeSlot == slot
-        let s: CGFloat = effSize * 0.84
-        return VStack(spacing: 1) {
-            Image(systemName: icon)
-                .font(.system(size: s * 0.40, weight: .bold))
-                .foregroundColor(.white)
-            Text(label)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.white.opacity(0.9))
-        }
-        .frame(width: s, height: s)
-        .background(Circle().fill(active ? color.opacity(0.92) : Color.black.opacity(0.75)))
-        .overlay(Circle().stroke(active ? Color.white : color.opacity(0.7), lineWidth: active ? 2.5 : 1.5))
-        .scaleEffect(active ? 1.16 : 1.0)
-        .offset(slotOffset(slot))
-    }
-
     var body: some View {
         let s = effSize
-        ZStack {
-            if expanded && !editMode {
-                slotBubble(.smoke,   icon: "smoke.fill",     label: "SMOKE", color: .gray)
-                slotBubble(.frag,    icon: "flame.circle.fill", label: "FRAG", color: .orange)
-                slotBubble(.molotov, icon: "flame.fill",     label: "MOLO",  color: .red)
-            }
-
-            VStack(spacing: 1) {
-                Image(systemName: "circle.grid.cross.fill")
-                    .font(.system(size: s * 0.38, weight: .semibold))
-                    .foregroundColor(.white)
-                Text(editMode ? "UTIL" : "HOLD")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(editMode ? .yellow : .white.opacity(0.7))
-            }
-            .frame(width: s, height: s)
-            .background(Circle().fill(expanded ? Color.orange.opacity(0.6) : Color.black.opacity(0.45)))
-            .overlay(Circle().stroke(editMode && isSelected ? Color.orange : Color.white.opacity(0.45), lineWidth: isSelected ? 3 : 1.5))
+        VStack(spacing: 1) {
+            Image(systemName: icon)
+                .font(.system(size: max(14, s * 0.40), weight: .semibold))
+                .foregroundColor(.white)
+            Text(editMode ? KeyBindings.shortName(for: cfg.code) : label)
+                .font(.system(size: 8, weight: .bold))
+                .foregroundColor(editMode ? .yellow : .white.opacity(0.85))
         }
+        .frame(width: s, height: s)
+        .background(Circle().fill(isHolding ? accent.opacity(0.75) : Color.black.opacity(0.45)))
+        .overlay(
+            Circle().stroke(
+                editMode && isSelected ? Color.orange : (isHolding ? Color.white : Color.white.opacity(0.45)),
+                lineWidth: isSelected ? 3 : (isHolding ? 2.4 : 1.5)
+            )
+        )
+        .transaction { $0.animation = nil }
         .position(x: cfg.x * geoSize.width, y: cfg.y * geoSize.height)
-        .gesture(wheelGesture)
+        .gesture(holdGesture)
     }
 }
 
@@ -758,7 +759,7 @@ struct TouchButtonView: View {
         if editMode {
             return isSelected ? Color.orange : Color.white.opacity(0.55)
         }
-        return isDown ? Color.yellow : Color.white.opacity(0.38)
+        return isDown ? Color.yellow : Color.white.opacity(0.42)
     }
 
     private var buttonGesture: some Gesture {
@@ -768,7 +769,6 @@ struct TouchButtonView: View {
                     onSelect()
                     onMove(value.location)
                 } else if !isDown {
-                    // Send USB packet immediately before scheduling UI highlight redraw.
                     onPress(true)
                     isDown = true
                 }
@@ -784,7 +784,7 @@ struct TouchButtonView: View {
     var body: some View {
         let uiScale: CGFloat = geoSize.height < 520 ? 0.68 : 1.0
         let effSize: CGFloat = CGFloat(cfg.size) * uiScale
-        let iconSize: CGFloat = max(14, effSize * 0.37)
+        let iconSize: CGFloat = max(14, effSize * 0.40)
         VStack(spacing: 1) {
             Image(systemName: cfg.icon)
                 .font(.system(size: iconSize, weight: .semibold))
@@ -812,8 +812,7 @@ struct EditBarView: View {
     var body: some View {
         HStack(spacing: 12) {
             if selectedId == "ANALOG" {
-                Text("Analog")
-                    .font(.system(size: 12, weight: .bold)).foregroundColor(.orange)
+                Text("Analog").font(.system(size: 12, weight: .bold)).foregroundColor(.orange)
                 Text("Size").font(.system(size: 11)).foregroundColor(.white.opacity(0.8))
                 Slider(value: $layout.analog.radius, in: 50...130).frame(width: 80)
                     .onChange(of: layout.analog.radius) { _ in onSave() }
@@ -828,12 +827,21 @@ struct EditBarView: View {
                 Slider(value: $layout.analog.sprintSensitivity, in: 0...100).frame(width: 80)
                     .onChange(of: layout.analog.sprintSensitivity) { _ in onSave() }
             } else if selectedId == "UTILITY" {
-                Text("Utility").font(.system(size: 12, weight: .bold)).foregroundColor(.orange)
+                Text("Utility (Hold)").font(.system(size: 12, weight: .bold)).foregroundColor(.orange)
+                Picker("Bind", selection: $layout.utility.code) {
+                    ForEach(KeyBindings.all) { Text($0.name).tag($0.code) }
+                }.pickerStyle(.menu).tint(.yellow).onChange(of: layout.utility.code) { _ in onSave() }
                 Text("Size").font(.system(size: 11)).foregroundColor(.white.opacity(0.8))
                 Slider(value: $layout.utility.size, in: 44...100).frame(width: 100)
                     .onChange(of: layout.utility.size) { _ in onSave() }
-                Text("Atur keybind di ⚙ Settings")
-                    .font(.system(size: 11)).foregroundColor(.white.opacity(0.7))
+            } else if selectedId == "HEAL" {
+                Text("Obat (Hold)").font(.system(size: 12, weight: .bold)).foregroundColor(.green)
+                Picker("Bind", selection: $layout.heal.code) {
+                    ForEach(KeyBindings.all) { Text($0.name).tag($0.code) }
+                }.pickerStyle(.menu).tint(.yellow).onChange(of: layout.heal.code) { _ in onSave() }
+                Text("Size").font(.system(size: 11)).foregroundColor(.white.opacity(0.8))
+                Slider(value: $layout.heal.size, in: 44...100).frame(width: 100)
+                    .onChange(of: layout.heal.size) { _ in onSave() }
             } else if let idx = layout.buttons.firstIndex(where: { $0.id == selectedId }) {
                 Image(systemName: layout.buttons[idx].icon).foregroundColor(.orange)
                 Text(layout.buttons[idx].label)
@@ -863,6 +871,7 @@ struct SettingsSheetView: View {
     @Binding var layout: PadLayout
     let onSave: () -> Void
     let onReset: () -> Void
+    @State private var backupNote: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -872,13 +881,13 @@ struct SettingsSheetView: View {
                     Toggle("Tampilkan Layar PC (Mirror)", isOn: $video.enabled)
                     Picker("Mode Layar", selection: $video.scaleMode) {
                         Text("Fit (Utuh, Tanpa Terpotong)").tag("fit")
-                        Text("Stretch (Full Layar iPad)").tag("stretch")
+                        Text("Stretch (Full Layar)").tag("stretch")
                         Text("Crop (Fill)").tag("crop")
                     }
                     .pickerStyle(.menu)
                 }
 
-                Section("Gyro & Aim") {
+                Section("Gyro, Aim & Wheel") {
                     Toggle("Aktifkan Gyro", isOn: $server.gyroEnabled)
                     VStack(alignment: .leading) {
                         Text("Sensitivitas Gyro: \(Int(server.sensitivity))")
@@ -888,41 +897,45 @@ struct SettingsSheetView: View {
                         Text("Sensitivitas Geser Layar: \(String(format: "%.1f", server.touchSensitivity))")
                         Slider(value: $server.touchSensitivity, in: 0.4...4.0)
                     }
-                }
-
-                Section("Analog & Sprint Lock") {
                     VStack(alignment: .leading) {
-                        Text("Sprint Sensitivity: \(Int(layout.analog.sprintSensitivity))%")
-                        Slider(value: $layout.analog.sprintSensitivity, in: 0...100)
-                            .onChange(of: layout.analog.sprintSensitivity) { _ in onSave() }
-                    }
-                    VStack(alignment: .leading) {
-                        Text("Ukuran Analog: \(Int(layout.analog.radius))")
-                        Slider(value: $layout.analog.radius, in: 50...130)
-                            .onChange(of: layout.analog.radius) { _ in onSave() }
-                    }
-                    VStack(alignment: .leading) {
-                        Text("Ukuran Sprint Lock: \(Int(layout.analog.lockSize))")
-                        Slider(value: $layout.analog.lockSize, in: 20...52)
-                            .onChange(of: layout.analog.lockSize) { _ in onSave() }
-                    }
-                    VStack(alignment: .leading) {
-                        Text("Jarak Sprint Lock: \(Int(layout.analog.lockDistance))")
-                        Slider(value: $layout.analog.lockDistance, in: 85...220)
-                            .onChange(of: layout.analog.lockDistance) { _ in onSave() }
+                        Text("Sensitivitas Putar Wheel (Utility/Obat): \(String(format: "%.1f", server.wheelSensitivity))")
+                        Slider(value: $server.wheelSensitivity, in: 0.6...4.0)
                     }
                 }
 
-                Section("Utility Swipe (Kiri Atas / Atas / Kanan Atas)") {
-                    Picker("Smoke (Kiri Atas)", selection: $layout.utility.smokeCode) {
+                Section("Wheel Hold (PUBG PC)") {
+                    Picker("Tombol Utility Wheel (Tahan)", selection: $layout.utility.code) {
                         ForEach(KeyBindings.all) { Text($0.name).tag($0.code) }
-                    }.onChange(of: layout.utility.smokeCode) { _ in onSave() }
-                    Picker("Frag (Tengah Atas)", selection: $layout.utility.fragCode) {
+                    }.onChange(of: layout.utility.code) { _ in onSave() }
+                    Picker("Tombol Obat Wheel (Tahan)", selection: $layout.heal.code) {
                         ForEach(KeyBindings.all) { Text($0.name).tag($0.code) }
-                    }.onChange(of: layout.utility.fragCode) { _ in onSave() }
-                    Picker("Molotov (Kanan Atas)", selection: $layout.utility.molotovCode) {
-                        ForEach(KeyBindings.all) { Text($0.name).tag($0.code) }
-                    }.onChange(of: layout.utility.molotovCode) { _ in onSave() }
+                    }.onChange(of: layout.heal.code) { _ in onSave() }
+                }
+
+                Section("Simpan & Cadangkan Layout") {
+                    Text("Layout otomatis tersimpan di penyimpanan perangkat & file dokumen.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Button("Salin Backup Layout (Copy JSON)") {
+                        if let d = try? JSONEncoder().encode(layout),
+                           let str = String(data: d, encoding: .utf8) {
+                            UIPasteboard.general.string = str
+                            backupNote = "Backup disalin ke clipboard."
+                        }
+                    }
+                    Button("Pulihkan Layout dari Clipboard (Paste JSON)") {
+                        if let str = UIPasteboard.general.string,
+                           let d = str.data(using: .utf8),
+                           let restored = try? JSONDecoder().decode(PadLayout.self, from: d) {
+                            layout = restored
+                            onSave()
+                            backupNote = "Layout berhasil dipulihkan!"
+                        } else {
+                            backupNote = "Clipboard tidak berisi backup layout valid."
+                        }
+                    }
+                    if let note = backupNote {
+                        Text(note).font(.caption).foregroundColor(.orange)
+                    }
                 }
 
                 Section("Keybind Semua Tombol") {
@@ -938,10 +951,15 @@ struct SettingsSheetView: View {
                             .onChange(of: layout.buttons[idx].code) { _ in onSave() }
                         }
                     }
+                    Button("Reset Keybind ke Default PUBG PC (Posisi Tetap)") {
+                        layout.resetKeybindsOnly()
+                        onSave()
+                        backupNote = "Keybind dikembalikan ke default (Tas=Tab, Utility=G, Obat=~)."
+                    }
                 }
 
                 Section {
-                    Button("Reset Semua Layout", role: .destructive) {
+                    Button("Reset Semua Layout & Posisi", role: .destructive) {
                         onReset()
                     }
                 }
@@ -1015,22 +1033,32 @@ struct ContentView: View {
     @State private var editMode = false
     @State private var showSettings = false
     @State private var selectedId: String? = nil
-    @State private var lastAimPoint: CGPoint? = nil
+    @State private var lastAimTranslation: CGSize? = nil
     private static let layoutKey = "ipadpad.layout.v3"
 
+    private static var layoutFileURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ipadpad-layout.json")
+    }
+
+    // Use translation relative to drag start + spike guard so multi-touch never snaps camera 180°.
     private var touchAimGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 guard !editMode else { return }
-                if let prev = lastAimPoint {
-                    let dx = Float((value.location.x - prev.x) * server.touchSensitivity)
-                    let dy = Float((value.location.y - prev.y) * server.touchSensitivity)
-                    server.sendAimDelta(dx: dx, dy: dy)
+                if let prev = lastAimTranslation {
+                    let rawDx = value.translation.width - prev.width
+                    let rawDy = value.translation.height - prev.height
+                    if abs(rawDx) < 90 && abs(rawDy) < 90 {
+                        let dx = Float(rawDx * server.touchSensitivity)
+                        let dy = Float(rawDy * server.touchSensitivity)
+                        server.sendAimDelta(dx: dx, dy: dy)
+                    }
                 }
-                lastAimPoint = value.location
+                lastAimTranslation = value.translation
             }
             .onEnded { _ in
-                lastAimPoint = nil
+                lastAimTranslation = nil
             }
     }
 
@@ -1038,7 +1066,6 @@ struct ContentView: View {
         ZStack {
             Color(white: 0.08).ignoresSafeArea()
 
-            // Keep mirror layer outside safe-area-inset GeometryReader so iPhone gets true edge-to-edge full screen.
             if video.enabled {
                 H264VideoView(layer: video.displayLayer)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1048,82 +1075,103 @@ struct ContentView: View {
 
             GeometryReader { geo in
                 ZStack {
-                    // Transparent aim swipe layer behind buttons & analog
                     Color.clear
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .gesture(touchAimGesture)
 
-                AnalogStickView(
-                    cfg: $layout.analog,
-                    editMode: editMode,
-                    isSelected: selectedId == "ANALOG",
-                    geoSize: geo.size,
-                    onKey: { vk, down in server.sendButton(code: vk, down: down) },
-                    onSelect: { selectedId = "ANALOG" },
-                    onSave: { Self.saveLayout(layout) }
-                )
-
-                UtilityWheelView(
-                    cfg: $layout.utility,
-                    editMode: editMode,
-                    isSelected: selectedId == "UTILITY",
-                    geoSize: geo.size,
-                    onTrigger: { code in server.tapButton(code: code) },
-                    onSelect: { selectedId = "UTILITY" },
-                    onSave: { Self.saveLayout(layout) }
-                )
-
-                ForEach(layout.buttons.indices, id: \.self) { idx in
-                    let id = layout.buttons[idx].id
-                    TouchButtonView(
-                        cfg: layout.buttons[idx],
+                    AnalogStickView(
+                        cfg: $layout.analog,
                         editMode: editMode,
-                        isSelected: selectedId == id,
+                        isSelected: selectedId == "ANALOG",
                         geoSize: geo.size,
-                        onPress: { down in server.sendButton(code: layout.buttons[idx].code, down: down) },
-                        onSelect: { selectedId = id },
-                        onMove: { loc in
-                            layout.buttons[idx].x = min(0.96, max(0.04, loc.x / geo.size.width))
-                            layout.buttons[idx].y = min(0.94, max(0.11, loc.y / geo.size.height))
+                        onKey: { vk, down in server.sendButton(code: vk, down: down) },
+                        onSelect: { selectedId = "ANALOG" },
+                        onSave: { Self.saveLayout(layout) }
+                    )
+
+                    // Hold-to-open Utility/Throwable wheel (default G hold + drag rotates mouse)
+                    HoldWheelButtonView(
+                        cfg: $layout.utility,
+                        icon: "flame.circle.fill",
+                        label: "UTIL",
+                        accent: .orange,
+                        wheelSensitivity: server.wheelSensitivity,
+                        editMode: editMode,
+                        isSelected: selectedId == "UTILITY",
+                        geoSize: geo.size,
+                        onKey: { code, down in server.sendButton(code: code, down: down) },
+                        onMouseDelta: { dx, dy in server.sendAimDelta(dx: dx, dy: dy) },
+                        onSelect: { selectedId = "UTILITY" },
+                        onSave: { Self.saveLayout(layout) }
+                    )
+
+                    // Hold-to-open Heal/Meds wheel (default ~ hold + drag rotates mouse)
+                    HoldWheelButtonView(
+                        cfg: $layout.heal,
+                        icon: "cross.case.fill",
+                        label: "OBAT",
+                        accent: .green,
+                        wheelSensitivity: server.wheelSensitivity,
+                        editMode: editMode,
+                        isSelected: selectedId == "HEAL",
+                        geoSize: geo.size,
+                        onKey: { code, down in server.sendButton(code: code, down: down) },
+                        onMouseDelta: { dx, dy in server.sendAimDelta(dx: dx, dy: dy) },
+                        onSelect: { selectedId = "HEAL" },
+                        onSave: { Self.saveLayout(layout) }
+                    )
+
+                    ForEach(layout.buttons.indices, id: \.self) { idx in
+                        let id = layout.buttons[idx].id
+                        TouchButtonView(
+                            cfg: layout.buttons[idx],
+                            editMode: editMode,
+                            isSelected: selectedId == id,
+                            geoSize: geo.size,
+                            onPress: { down in server.sendButton(code: layout.buttons[idx].code, down: down) },
+                            onSelect: { selectedId = id },
+                            onMove: { loc in
+                                layout.buttons[idx].x = min(0.96, max(0.04, loc.x / geo.size.width))
+                                layout.buttons[idx].y = min(0.94, max(0.11, loc.y / geo.size.height))
+                            }
+                        )
+                    }
+
+                    TopBarView(
+                        server: server,
+                        editMode: $editMode,
+                        showSettings: $showSettings,
+                        onSave: { Self.saveLayout(layout) },
+                        onReset: {
+                            layout = PadLayout()
+                            selectedId = nil
+                            Self.saveLayout(layout)
                         }
                     )
-                }
+                    .position(x: geo.size.width / 2, y: 28)
 
-                TopBarView(
-                    server: server,
-                    editMode: $editMode,
-                    showSettings: $showSettings,
-                    onSave: { Self.saveLayout(layout) },
-                    onReset: {
-                        layout = PadLayout()
-                        selectedId = nil
-                        Self.saveLayout(layout)
+                    if editMode, let sid = selectedId {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            EditBarView(layout: $layout, selectedId: sid, onSave: { Self.saveLayout(layout) })
+                        }
+                        .frame(maxWidth: geo.size.width - 24)
+                        .position(x: geo.size.width / 2, y: 74)
                     }
-                )
-                .position(x: geo.size.width / 2, y: 28)
 
-                if editMode, let sid = selectedId {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        EditBarView(layout: $layout, selectedId: sid, onSave: { Self.saveLayout(layout) })
+                    if let tag = server.updateTag, let url = server.updateURL {
+                        HStack(spacing: 10) {
+                            Text("Update \(tag) tersedia")
+                                .font(.system(size: 12, weight: .semibold)).foregroundColor(.black)
+                            Link("Download", destination: url)
+                                .font(.system(size: 12, weight: .bold)).foregroundColor(.blue)
+                            Button("×") { server.updateTag = nil }
+                                .foregroundColor(.black.opacity(0.7))
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Capsule().fill(Color.yellow))
+                        .position(x: geo.size.width / 2, y: editMode ? 122 : 70)
                     }
-                    .frame(maxWidth: geo.size.width - 24)
-                    .position(x: geo.size.width / 2, y: 74)
-                }
-
-                if let tag = server.updateTag, let url = server.updateURL {
-                    HStack(spacing: 10) {
-                        Text("Update \(tag) tersedia")
-                            .font(.system(size: 12, weight: .semibold)).foregroundColor(.black)
-                        Link("Download", destination: url)
-                            .font(.system(size: 12, weight: .bold)).foregroundColor(.blue)
-                        Button("×") { server.updateTag = nil }
-                            .foregroundColor(.black.opacity(0.7))
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Capsule().fill(Color.yellow))
-                    .position(x: geo.size.width / 2, y: editMode ? 122 : 70)
-                }
                 }
             }
         }
@@ -1149,16 +1197,25 @@ struct ContentView: View {
     }
 
     static func loadLayout() -> PadLayout {
-        guard let d = UserDefaults.standard.data(forKey: layoutKey),
-              let l = try? JSONDecoder().decode(PadLayout.self, from: d) else {
-            return PadLayout()
+        if let d = UserDefaults.standard.data(forKey: layoutKey),
+           let l = try? JSONDecoder().decode(PadLayout.self, from: d) {
+            return l
         }
-        return l
+        if let url = layoutFileURL,
+           let d = try? Data(contentsOf: url),
+           let l = try? JSONDecoder().decode(PadLayout.self, from: d) {
+            UserDefaults.standard.set(d, forKey: layoutKey)
+            return l
+        }
+        return PadLayout()
     }
 
     static func saveLayout(_ l: PadLayout) {
         if let d = try? JSONEncoder().encode(l) {
             UserDefaults.standard.set(d, forKey: layoutKey)
+            if let url = layoutFileURL {
+                try? d.write(to: url, options: .atomic)
+            }
         }
     }
 }
